@@ -24,6 +24,7 @@ STOP_EVENT 是模块级状态，每条腿之间必须 clear，否则第③条会
 """
 import os
 import sys
+import threading
 import types
 from pathlib import Path
 from _cleanup import rmtree_cleanup, scratch_dir  # noqa: E402  （scratch 目录位置 + 删前放句柄）
@@ -127,11 +128,13 @@ def _state_with_pid():
 
 
 def _leg(fn):
-    """跑一条腿：先清 STOP_EVENT（重入守卫），无论如何都还原补丁与 Tk 桩。"""
+    """跑一条腿：先清 STOP_EVENT（重入守卫），等待异步退出线程结束再还原补丁与 Tk 桩。"""
     M.STOP_EVENT.clear()
     icon = _Icon()
     try:
-        fn(icon)
+        res = fn(icon)
+        if isinstance(res, threading.Thread):
+            res.join(timeout=5.0)
     finally:
         M.tray_kit.confirm_quit_dialog = _orig_confirm
         M.stop_process_group = _orig_stop_group

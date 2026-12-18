@@ -4,9 +4,10 @@ All notable changes to dsh-helper are documented here.
 The tagging convention matches the versions in this file.
 
 ## Unreleased
-- **配置保存编码与原子落盘加固**：`save_config()` 改为带锁 UTF-8 原子写（自动创建父目录、同目录临时文件 + `os.replace`），保留磁盘已有的 `language` 及扩展字段，并移除旧版遗留的 `autostart` 键（同时清理出厂 `config.json` 中的 `autostart`）。
-- **Launch Token 全链路脱敏**：`append_output()` 日志与 `STATE["last_output"]`、`start_impl()` 通知气泡以及 `open_panel()` 日志统一经过 `tray_kit.mask_token()` 掩码处理，完整带 token 地址仅用于内存、打开浏览器与显式复制。
-- **构建与测试整理**：发布包 `doc/` 仅包含面向用户的 `dsh-upgrade-guide.md`；补充 `requirements.txt` 与 CI 隔离环境变量；修复 `src/icons.py` 原始文档串转义告警，修复 `tests/test_temp_kit.py` 时钟分辨率竞态与隔离保护，为 `tests/test_tray_initial_state.py` 补齐数据目录隔离。
+- **配置保存编码与原子落盘加固**：`save_config()` 改接 `template.config_kit.save_json_config` 实现带锁 UTF-8 原子写（自动创建父目录、同目录临时文件 + `os.replace`），保留磁盘已有的 `language` 及扩展字段，并移除旧版遗留的 `autostart` 键（同时清理出厂 `config.json` 中的 `autostart`）。
+- **Launch Token 全链路脱敏与地址保活**：`append_output()` 日志与 `STATE["last_output"]`、`start_impl()` 通知气泡以及 `open_panel()` 日志统一经过 `tray_kit.mask_token()` 掩码处理，完整带 token 地址仅用于内存、打开浏览器与显式复制；`refresh_state()` 在同端口瞬时探测失败回退发现时保留既有带 token 地址并避让启动过渡态。
+- **进程生命周期、控制台信号与升级助手稳定性修复**：`spawn_managed_dsh()` 在 `Popen` 前记录文件尾偏移供 `tail_process_output()` 从准确起点读取，消除首屏输出被跳过竞态，并在停止、退出及异常检测路径显式关闭父端输出文件句柄；`perform_quit()` 补收监听端口对应进程并协调操作锁；`send_ctrl_c()` 加全局控制台互斥锁并在 `finally` 中恢复控制台信号处理器；升级目标版本输入框改用临时隐藏根窗并及时销毁，升级记录按调用批次传递独立路径并清洗非法文件名字符；退出确认、升级菜单、更新下载防重入及面板打开/复制动作均避免阻塞托盘回调线程。
+- **模板能力接线、构建与测试整理**：参数卡补齐 `AUTOSTART_TARGET = "runtime"`；重复启动 `show.request` 与单实例名称探针改接模板 `tray_kit` 公共接口；启动清理向 `update_helper.sweep_stale_update_dirs()` 传入自定义更新暂存目录；发布包补充 `CHANGELOG.md` 与 `LICENSE`，`doc/` 仅保留面向用户的 `dsh-upgrade-guide.md`；补充 `requirements.txt` 与 CI 隔离环境变量，修复 `src/icons.py` 原始文档串转义告警与测试隔离问题。
 
 ## 1.8.15
 - **托管 dsh 输出改为文件重定向 + 异步追踪**：托管 `dsh web` 的 stdout/stderr 重定向至 `logs/dsh-output.log` 并由后台线程追踪，消除退出 `dsh-helper` 时因管道关闭引发 Node `EPIPE` 崩溃的问题。

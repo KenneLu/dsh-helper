@@ -183,8 +183,8 @@ try:
                 return None
 
         main.build_dsh_command = lambda: ["dsh.cmd", "web"]
-        main.spawn_managed_dsh = lambda _cmd: (_FakeProc(), Path(_TMP) / "dsh-out.log")
-        main.tail_process_output = lambda _path, _proc: main.append_output(f"Ready: {full_url}")
+        main.spawn_managed_dsh = lambda _cmd: (_FakeProc(), Path(_TMP) / "dsh-out.log", 0)
+        main.tail_process_output = lambda _path, _proc, start_offset=None: main.append_output(f"Ready: {full_url}")
         main.probe_url = lambda url: url == full_url
 
         started_ok = main.start_impl()

@@ -122,7 +122,7 @@ if exist "%RELEASE_DIR%" (
 )
 
 echo [GATE] py_compile src\main.py + src\icons.py + src\app_params.py + src\template ...
-"%PY%" -m py_compile src\main.py src\icons.py src\app_params.py src\template\appconfig\appconfig.py src\template\autostart\autostart.py src\template\i18n\i18n.py src\template\update_helper\update_helper.py src\template\paths\paths.py src\template\log_kit\log_kit.py src\template\tray_kit\tray_kit.py
+"%PY%" -m py_compile src\main.py src\icons.py src\app_params.py src\template\appconfig\appconfig.py src\template\autostart\autostart.py src\template\config_kit\config_kit.py src\template\i18n\i18n.py src\template\update_helper\update_helper.py src\template\paths\paths.py src\template\log_kit\log_kit.py src\template\tray_kit\tray_kit.py
 if errorlevel 1 (
   echo [ERROR] compile gate failed.
   if not defined NOPAUSE pause
@@ -282,6 +282,8 @@ rmdir /s /q "build\dist_tmp" 2>nul
 copy /y config.json "%RELEASE_DIR%\config.json" >nul 2>nul
 if exist README.md copy /y README.md "%RELEASE_DIR%" >nul
 if exist README.zh-CN.md copy /y README.zh-CN.md "%RELEASE_DIR%" >nul
+if exist CHANGELOG.md copy /y CHANGELOG.md "%RELEASE_DIR%" >nul
+if exist LICENSE copy /y LICENSE "%RELEASE_DIR%" >nul
 rem Ship only the user-facing upgrade guide (exclude internal design/self-check notes in doc\).
 if exist "doc\dsh-upgrade-guide.md" (
   if not exist "%RELEASE_DIR%\doc" mkdir "%RELEASE_DIR%\doc"
@@ -332,6 +334,16 @@ rem The tray menu opens the upgrade guide from the install dir; a missing guide
 rem makes that menu item a dead end in frozen mode.
 if not exist "%RELEASE_DIR%\doc\dsh-upgrade-guide.md" (
   echo [ERROR] upgrade guide missing from the release.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\CHANGELOG.md" (
+  echo [ERROR] CHANGELOG.md missing from the release.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\LICENSE" (
+  echo [ERROR] LICENSE missing from the release.
   if not defined NOPAUSE pause
   exit /b 1
 )

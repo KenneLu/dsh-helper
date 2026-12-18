@@ -8,6 +8,7 @@ VERSION 不入卡：单一事实源在 src/main.py（build.bat / release.yml fin
 APP_ID = "dsh-helper"
 APP_NAME = "dsh-helper"
 AUTOSTART_KEY = APP_NAME
+AUTOSTART_TARGET = "runtime"
 REPO_OWNER = "KenneLu"
 REPO_NAME = "dsh-helper"
 EXE_NAME = "dsh-helper.exe"

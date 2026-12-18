@@ -36,7 +36,7 @@ for _env_name in ("DSH_HELPER_DATA_DIR", "LOCALAPPDATA", "XDG_DATA_HOME"):
     if _env_name in os.environ and not os.environ[_env_name].strip():
         del os.environ[_env_name]
 
-from template import autostart, i18n, log_kit, paths, temp_kit, tray_icons, tray_kit, update_helper, update_ui   # noqa: E402
+from template import autostart, config_kit, i18n, log_kit, paths, temp_kit, tray_icons, tray_kit, update_helper, update_ui   # noqa: E402
 from template.appconfig import APP_ID, ICON_ASSET as ICON_ASSET_REL   # noqa: E402
 
 
@@ -52,7 +52,7 @@ try:
     import ctypes
 except ImportError:  # pragma: no cover - Windows 一定有；非 Windows 源码态降级为无弹窗
     ctypes = None
-SHOW_REQUEST_PATH = USER_DATA_DIR / "show.request"   # 第二实例请求常驻实例提示"已在运行"
+SHOW_REQUEST_PATH = tray_kit.make_show_request_path(USER_DATA_DIR)   # 第二实例请求常驻实例提示"已在运行"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 URL_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost):([0-9]{1,5})(?:/[^\s]*)?", re.I)
 
@@ -217,48 +217,24 @@ def save_config():
     """线程安全、UTF-8 原子落盘配置，保留既有 language 与未知扩展键。"""
     try:
         with CONFIG_LOCK:
-            existing = {}
-            if CONFIG_PATH.exists():
-                try:
-                    parsed = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-                    if isinstance(parsed, dict):
-                        existing = parsed
-                except Exception as exc:
-                    log(f"config read before save failed: {exc}")
-            existing.pop("autostart", None)
-            payload_dict = dict(existing)
-            if "language" not in payload_dict and CFG.get("language"):
-                payload_dict["language"] = CFG["language"]
-            payload_dict.update(
-                {
-                    "dsh_cmd": CFG.get("dsh_cmd", ""),
-                    "host": CFG.get("host", "127.0.0.1"),
-                    "port": CFG.get("port", DEFAULT_PORT),
-                    "status_refresh_interval_sec": current_status_refresh_interval(),
-                    "start_on_launch": bool(CFG.get("start_on_launch", False)),
-                    "quit_stop_dsh": bool(CFG.get("quit_stop_dsh", False)),
-                }
+            payload = {
+                "dsh_cmd": CFG.get("dsh_cmd", ""),
+                "host": CFG.get("host", "127.0.0.1"),
+                "port": CFG.get("port", DEFAULT_PORT),
+                "status_refresh_interval_sec": current_status_refresh_interval(),
+                "start_on_launch": bool(CFG.get("start_on_launch", False)),
+                "quit_stop_dsh": bool(CFG.get("quit_stop_dsh", False)),
+            }
+            if CFG.get("language"):
+                disk_cfg = config_kit.load_json_config(CONFIG_PATH)
+                if "language" not in disk_cfg:
+                    payload["language"] = CFG["language"]
+            config_kit.save_json_config(
+                CONFIG_PATH,
+                payload,
+                merge_existing=True,
+                strip_keys=("autostart",),
             )
-            payload = json.dumps(payload_dict, ensure_ascii=False, indent=2) + "\n"
-            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{CONFIG_PATH.name}.",
-                suffix=".tmp",
-                dir=str(CONFIG_PATH.parent),
-            )
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_path, CONFIG_PATH)
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
     except Exception as exc:
         log(f"config save failed: {exc}")
 
@@ -689,6 +665,25 @@ def url_port(url):
     return int(match.group(1)) if match else None
 
 
+_TOKEN_PARAM_RE = re.compile(r"[?&]token=[^&\s]+", re.I)
+
+
+def _has_launch_token(url):
+    return bool(url and _TOKEN_PARAM_RE.search(url))
+
+
+def _merge_discovered_url(existing_url, discovered_url):
+    """已有同端口带 launch token 的地址时保留它，防止被无 token 的探测结果覆盖。"""
+    if (
+        _has_launch_token(existing_url)
+        and not _has_launch_token(discovered_url)
+        and url_port(existing_url) is not None
+        and url_port(existing_url) == url_port(discovered_url)
+    ):
+        return existing_url
+    return discovered_url
+
+
 def probe_url(url):
     if not url:
         return False
@@ -837,17 +832,37 @@ def prepare_dsh_output_log(path):
     return open(path, "a", encoding="utf-8", errors="replace")
 
 
+def _close_dsh_output_file():
+    """安全关闭父进程持有的 dsh 输出日志句柄，避免句柄在停止或退出后滞留。"""
+    global _DSH_OUTPUT_FILE
+    handle = _DSH_OUTPUT_FILE
+    _DSH_OUTPUT_FILE = None
+    if handle is not None:
+        try:
+            handle.close()
+        except Exception:
+            pass
+
+
 def spawn_managed_dsh(command):
-    """启动 dsh，返回 ``(proc, log_path)``。
+    """启动 dsh，返回 ``(proc, log_path, start_offset)``。
 
     stdout/stderr 重定向到日志文件（**不用 PIPE**）：helper 一退出，管道读端
     立即关闭，dsh（dsh.cmd → node.exe）下次写 stdout 就收到 ERROR_BROKEN_PIPE
     → Node 抛未处理的 EPIPE 直接崩（ws-mcp 每 30 秒写重连失败日志必然触发）。
     写文件则 dsh 持有自己的文件句柄，与 helper 生死无关。
+    在 ``Popen`` 之前记录当前文件尾偏移 ``start_offset``，供 tail 线程从精确起点
+    读取，避免子进程首屏输出抢先落盘而被 ``SEEK_END`` 跳过。
     """
     global _DSH_OUTPUT_FILE
+    _close_dsh_output_file()
     log_path = dsh_output_log_path()
     out_file = prepare_dsh_output_log(log_path)
+    try:
+        out_file.seek(0, os.SEEK_END)
+        start_offset = out_file.tell()
+    except OSError:
+        start_offset = 0
     try:
         proc = subprocess.Popen(
             command,
@@ -866,18 +881,25 @@ def spawn_managed_dsh(command):
         raise
     # 持有文件对象引用：Popen 也会存，但显式持有更稳（防 GC 提前关掉父端句柄）。
     _DSH_OUTPUT_FILE = out_file
-    return proc, log_path
+    return proc, log_path, start_offset
 
 
-def tail_process_output(log_path, proc):
+def tail_process_output(log_path, proc, start_offset=None):
     """tail dsh 的输出日志文件，把新增行喂给 append_output。
 
-    从**文件末尾**开始读：历史日志不污染 last_output，文件里仍保留完整证据。
-    dsh 退出（EOF 且进程已不在）后收尾，把最后半行也吃掉。
+    优先从 ``Popen`` 前记录的 ``start_offset`` 读取，避免子进程首屏输出被 ``SEEK_END``
+    跳过；未传时回退至文件末尾。dsh 退出（EOF 且进程已不在）后收尾，把最后半行也吃掉。
     """
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-            fh.seek(0, os.SEEK_END)
+            if start_offset is not None and start_offset >= 0:
+                try:
+                    file_size = Path(log_path).stat().st_size
+                except OSError:
+                    file_size = int(start_offset)
+                fh.seek(min(int(start_offset), file_size))
+            else:
+                fh.seek(0, os.SEEK_END)
             pending = ""
             while True:
                 chunk = fh.read()
@@ -938,6 +960,7 @@ def build_dsh_command():
 GRACEFUL_STOP_WAIT_SEC = 8.0
 _CTRL_C_EVENT = 0
 _STD_HANDLES = (-10, -11, -12)  # STD_INPUT / STD_OUTPUT / STD_ERROR_HANDLE
+_CONSOLE_LOCK = threading.Lock()
 
 
 def _restore_std_handles(k32, saved):
@@ -956,46 +979,54 @@ def send_ctrl_c(pid):
     它们就成了失效句柄。而 subprocess 在 Windows 上要用 GetStdHandle 的结果去做
     _make_inheritable，于是之后**每一次** subprocess.run 都会抛 WinError 6（句柄无效）
     —— taskkill、reg query、dsh.cmd --help 校验全部报废。1.4 实测踩到过这个坑。
+    进程全局同一时刻只能附着一个控制台，因此用 _CONSOLE_LOCK 串行化附着/释放，并在
+    finally 中恢复本进程的 Ctrl+C 处理器。
     """
     if os.name != "nt" or not pid:
         return False
     import ctypes
     from ctypes import wintypes
 
-    try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.AttachConsole.argtypes = [wintypes.DWORD]
-        k32.AttachConsole.restype = wintypes.BOOL
-        k32.FreeConsole.argtypes = []
-        k32.FreeConsole.restype = wintypes.BOOL
-        k32.GetStdHandle.argtypes = [wintypes.DWORD]
-        k32.GetStdHandle.restype = wintypes.HANDLE
-        k32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
-        k32.SetStdHandle.restype = wintypes.BOOL
-        k32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
-        k32.SetConsoleCtrlHandler.restype = wintypes.BOOL
-        k32.GenerateConsoleCtrlEvent.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k32.GenerateConsoleCtrlEvent.restype = wintypes.BOOL
-
-        saved = [(handle_id, k32.GetStdHandle(handle_id)) for handle_id in _STD_HANDLES]
-        k32.FreeConsole()  # 托盘程序本没有 console；保险起见先释放
-        if not k32.AttachConsole(int(pid)):
-            _restore_std_handles(k32, saved)
-            return False
+    with _CONSOLE_LOCK:
         try:
-            # 先把自己设为忽略 Ctrl+C，否则这次广播会把 helper 自己一起打断
-            k32.SetConsoleCtrlHandler(None, True)
-            time.sleep(0.05)
-            ok = bool(k32.GenerateConsoleCtrlEvent(_CTRL_C_EVENT, 0))
-            time.sleep(0.05)
-            k32.SetConsoleCtrlHandler(None, False)
-            return ok
-        finally:
-            k32.FreeConsole()
-            _restore_std_handles(k32, saved)
-    except Exception as exc:
-        log(f"send_ctrl_c failed pid={pid}: {exc}")
-        return False
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.AttachConsole.argtypes = [wintypes.DWORD]
+            k32.AttachConsole.restype = wintypes.BOOL
+            k32.FreeConsole.argtypes = []
+            k32.FreeConsole.restype = wintypes.BOOL
+            k32.GetStdHandle.argtypes = [wintypes.DWORD]
+            k32.GetStdHandle.restype = wintypes.HANDLE
+            k32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+            k32.SetStdHandle.restype = wintypes.BOOL
+            k32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+            k32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+            k32.GenerateConsoleCtrlEvent.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.GenerateConsoleCtrlEvent.restype = wintypes.BOOL
+
+            saved = [(handle_id, k32.GetStdHandle(handle_id)) for handle_id in _STD_HANDLES]
+            k32.FreeConsole()  # 托盘程序本没有 console；保险起见先释放
+            if not k32.AttachConsole(int(pid)):
+                _restore_std_handles(k32, saved)
+                return False
+            handler_disabled = False
+            try:
+                # 先把自己设为忽略 Ctrl+C，否则这次广播会把 helper 自己一起打断
+                handler_disabled = bool(k32.SetConsoleCtrlHandler(None, True))
+                time.sleep(0.05)
+                ok = bool(k32.GenerateConsoleCtrlEvent(_CTRL_C_EVENT, 0))
+                time.sleep(0.05)
+                return ok
+            finally:
+                if handler_disabled:
+                    try:
+                        k32.SetConsoleCtrlHandler(None, False)
+                    except Exception as exc:
+                        log(f"restore console ctrl handler failed: {exc}")
+                k32.FreeConsole()
+                _restore_std_handles(k32, saved)
+        except Exception as exc:
+            log(f"send_ctrl_c failed pid={pid}: {exc}")
+            return False
 
 
 def force_terminate_process_tree(pid):
@@ -1052,12 +1083,14 @@ def terminate_process_tree(pid, graceful=True):
 def clear_state(message=""):
     global MANAGED_PROCESS
     MANAGED_PROCESS = None
+    _close_dsh_output_file()
     set_state(phase="stopped", url="", pid=None, managed=False, message=message, last_output=[])
 
 
 def report_command_configuration_error(detail, status="invalid"):
     global MANAGED_PROCESS
     MANAGED_PROCESS = None
+    _close_dsh_output_file()
     set_state(
         phase="error",
         pid=None,
@@ -1078,6 +1111,7 @@ def report_runtime_start_failure(command_path, detail):
     global MANAGED_PROCESS
     valid, validation_detail = validate_dsh_command(command_path)
     MANAGED_PROCESS = None
+    _close_dsh_output_file()
     if not valid:
         message = i18n.t("notify_cmd_validate_failed", validation_detail)
         set_state(
@@ -1111,10 +1145,14 @@ def refresh_state():
     # dsh 版本行也住缓存：升级（外部改包）后让下一次菜单重画读到新版本。
     _DSH_VERSION_CACHE["done"] = False
     current = state_copy()
+    if current.get("phase") == "starting":
+        # 启动流程正在等待新进程就绪并捕获带 token 的首屏地址，监控刷新不抢写状态。
+        return
     proc = MANAGED_PROCESS
     if proc is not None and proc.poll() is not None:
         log(f"managed dsh exited rc={proc.returncode}")
         MANAGED_PROCESS = None
+        _close_dsh_output_file()
         proc = None
         current = state_copy()
 
@@ -1126,8 +1164,9 @@ def refresh_state():
             discovered = discover_existing_dsh()
             if discovered:
                 _pid, found_url, _cmdline = discovered
-                set_state(phase="running", url=found_url, pid=proc.pid, managed=True, message="")
-            elif current.get("phase") == "starting":
+                kept_url = _merge_discovered_url(url, found_url)
+                set_state(phase="running", url=kept_url, pid=proc.pid, managed=True, message="")
+            elif state_copy().get("phase") == "starting":
                 set_state(phase="starting", pid=proc.pid, managed=True)
             else:
                 set_state(phase="error", message=i18n.t("msg_process_no_response"), pid=proc.pid, managed=True)
@@ -1135,10 +1174,15 @@ def refresh_state():
         return
 
     discovered = discover_existing_dsh()
+    latest = state_copy()
+    if latest.get("phase") == "starting":
+        # 探测期间发起了启动流程，放弃本次陈旧扫描结果。
+        return
     if discovered:
-        pid, url, _cmdline = discovered
-        set_state(phase="running", url=url, pid=pid, managed=False, message=i18n.t("msg_taken_over"))
-    elif current.get("phase") not in ("starting", "stopping"):
+        pid, found_url, _cmdline = discovered
+        kept_url = _merge_discovered_url(latest.get("url", ""), found_url)
+        set_state(phase="running", url=kept_url, pid=pid, managed=False, message=i18n.t("msg_taken_over"))
+    elif latest.get("phase") not in ("starting", "stopping"):
         clear_state()
     update_menu()
 
@@ -1171,7 +1215,7 @@ def start_impl():
         notify(LAUNCH_PORT_NOTE)
     log("start: " + " ".join(command))
     try:
-        proc, log_path = spawn_managed_dsh(command)
+        proc, log_path, start_offset = spawn_managed_dsh(command)
     except OSError as exc:
         message = i18n.t("notify_start_failed", exc)
         log(message)
@@ -1187,10 +1231,22 @@ def start_impl():
 
     MANAGED_PROCESS = proc
     set_state(pid=proc.pid, managed=True)
-    threading.Thread(target=tail_process_output, args=(log_path, proc), daemon=True).start()
+    threading.Thread(
+        target=tail_process_output,
+        args=(log_path, proc),
+        kwargs={"start_offset": start_offset},
+        daemon=True,
+    ).start()
 
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
+        if STOP_EVENT.is_set():
+            abort_pids = {proc.pid}
+            abort_pids.update(listener_pids_for_port(url_port(state_copy().get("url", ""))))
+            stop_process_group(abort_pids)
+            clear_state()
+            log("dsh startup aborted: helper is exiting")
+            return False
         if proc.poll() is not None:
             tail = "；".join(state_copy().get("last_output", [])[-3:])
             detail = i18n.t("err_validate_rc", proc.returncode)
@@ -1239,6 +1295,7 @@ def stop_impl():
             break
         time.sleep(0.25)
     MANAGED_PROCESS = None
+    _close_dsh_output_file()
     refresh_state()
     after = state_copy()
     if after.get("phase") == "running":
@@ -1256,7 +1313,11 @@ def stop_impl():
 def restart_impl():
     if not stop_impl():
         return
+    if STOP_EVENT.is_set():
+        return
     time.sleep(0.5)
+    if STOP_EVENT.is_set():
+        return
     start_impl()
 
 
@@ -1475,9 +1536,7 @@ def dsh_command_ready():
     return state_copy().get("command_status") == "ready"
 
 
-def open_panel(_icon, _item):
-    refresh_state()
-    url = state_copy().get("url")
+def _open_url_in_browser(url):
     if not url:
         notify(i18n.t("notify_not_running"))
         return
@@ -1494,10 +1553,32 @@ def open_panel(_icon, _item):
         notify(i18n.t("notify_panel_open_failed", exc))
 
 
+def open_panel(_icon, _item):
+    url = state_copy().get("url")
+    if url:
+        _open_url_in_browser(url)
+        return
+
+    def _refresh_and_open():
+        refresh_state()
+        _open_url_in_browser(state_copy().get("url"))
+
+    threading.Thread(target=_refresh_and_open, name="dsh-open-panel", daemon=True).start()
+
+
 def copy_panel_url(_icon, _item):
-    refresh_state()
-    # 剪贴板要临时建一个 Tk 根 → 同样封送到 Tk 线程（落地·入口骨架）。
-    ui_post(lambda: copy_to_clipboard(state_copy().get("url", "")))
+    url = state_copy().get("url")
+    if url:
+        # 剪贴板要临时建一个 Tk 根 → 同样封送到 Tk 线程（落地·入口骨架）。
+        ui_post(lambda: copy_to_clipboard(url))
+        return
+
+    def _refresh_and_copy():
+        refresh_state()
+        refreshed = state_copy().get("url", "")
+        ui_post(lambda: copy_to_clipboard(refreshed))
+
+    threading.Thread(target=_refresh_and_copy, name="dsh-copy-url", daemon=True).start()
 
 
 def configured_dsh_command():
@@ -1794,72 +1875,90 @@ def toggle_language(_icon, _item):
     MENU_SIG.flush_deferred()
 
 
+_QUIT_DIALOG_LOCK = threading.Lock()
+_QUIT_THREAD = None
+
+
+def _quit_worker(icon):
+    try:
+        # 退出必须过确认框；取消/关窗不退出。降级链（禁止跳过确认）：
+        # 富对话框失败 → 原生 askyesno（清理按持久化配置）→ 弹窗链路整个不可用 → 放行退出且不碰 dsh。
+        def _decide_quit():
+            """退出确认裁决 → (proceed, stop_service)。**三态必须分开**。"""
+            try:
+                def _persist_quit_stop(value: bool) -> None:
+                    CFG["quit_stop_dsh"] = bool(value)
+                    save_config()
+
+                # 确认框要建 Tk 根 → 封送到唯一的 Tk 线程。
+                # 降级链两级都在里面跑：富对话框失败就走原生 askyesno（同样在那一个线程上）。
+                def _confirm():
+                    try:
+                        return tray_kit.confirm_quit_dialog(
+                            APP_NAME, i18n.t("quit_checkbox"),
+                            bool(CFG.get("quit_stop_dsh", False)),
+                            on_change=_persist_quit_stop,
+                            body_text=i18n.t("quit_native_text"),
+                            confirm_text=i18n.t("quit_confirm_yes"),
+                            cancel_text=i18n.t("quit_confirm_no"))
+                    except Exception as exc:
+                        log(f"quit dialog failed ({type(exc).__name__}: {exc}); "
+                            f"falling back to native confirm")
+                    try:
+                        import tkinter as _tk
+                        from tkinter import messagebox as _mb
+                        _root = _tk.Tk()
+                        _root.withdraw()
+                        _go = bool(_mb.askyesno(APP_NAME, i18n.t("quit_native_text")))
+                        _root.destroy()
+                        return {"go": _go, "stop_service": bool(CFG.get("quit_stop_dsh", False))}
+                    except Exception as exc2:
+                        # Tk 运行时缺失 / 会话不可交互：这不是用户作答，交给调用方放行。
+                        log(f"native confirm failed ({type(exc2).__name__}: {exc2})")
+                        return None
+
+                choice = ui_post(_confirm)
+            except Exception as exc:
+                log(f"quit confirm could not be marshalled ({type(exc).__name__}: {exc})")
+                return True, False         # 链路不可用 ⇒ 放行退出，服务不动
+            if choice is None:
+                log("quit confirm unavailable; quitting without stopping the service")
+                return True, False         # 同上：弹窗链路整个不可用
+            if not choice.get("go"):
+                log("quit cancelled by user")
+                return False, False        # 用户明确取消 ⇒ 不退出（确认框照旧有效）
+            return True, bool(choice.get("stop_service"))
+
+        _proceed, stop_dsh = _decide_quit()   # 持久化已随勾选动作完成
+        if not _proceed:
+            return
+        perform_quit(stop_dsh, icon=icon)
+    finally:
+        _QUIT_DIALOG_LOCK.release()
+
+
 def quit_menu(icon, _item):
-    # 重入守卫：等待优雅退出的这几秒里用户可能再点一次「退出」。第二个 Ctrl+C 会让
-    # dsh 走 forceExitOnce() 跳过落盘冲刷，恰好毁掉这次等待的意义，所以直接忽略。
+    """托盘「退出」：异步拉起确认框与收尾流程，避免阻塞托盘消息循环并防重复点击。"""
+    global _QUIT_THREAD
     if STOP_EVENT.is_set():
         log("quit ignored: already stopping")
-        return
-    # G4.1 条款 4：退出必须过确认框；取消/关窗不退出。降级链（G4.1 × G4.2 互补，
-    # 禁止跳过确认）：富对话框失败 → 原生 askyesno（清理按持久化配置）→
-    # 弹窗链路整个不可用（唯一豁免）→ 放行退出且不碰 dsh。
-    def _decide_quit():
-        """退出确认裁决 → (proceed, stop_service)。**三态必须分开**。
-
-        2026-09-19 缺陷：链路不可用（None）与用户明确取消（{"go": False}）共用一个
-        `return`，于是弹窗一坏用户就被锁死在工具里——ocx 1.2.2 实证：_internal 目录
-        被掏空、Tk 读不到 init.tcl，点「退出」静默无反应，只能用任务管理器。
-        「不可用 ⇒ 放行」不等于「默认 True」：确认框本身没被拆掉，问到就一定听用户的。
-        """
-        try:
-            def _persist_quit_stop(value: bool) -> None:
-                # G4.2 条款 5（2026-09-18 用户定）：勾选一变即持久化，不等「退出」点击
-                CFG["quit_stop_dsh"] = bool(value)
-                save_config()
-
-            # 确认框要建 Tk 根 → 封送到唯一的 Tk 线程（落地·入口骨架）。
-            # 降级链两级都在里面跑：富对话框失败就走原生 askyesno（同样在那一个线程上）。
-            def _confirm():
-                try:
-                    return tray_kit.confirm_quit_dialog(
-                        APP_NAME, i18n.t("quit_checkbox"),
-                        bool(CFG.get("quit_stop_dsh", False)),
-                        on_change=_persist_quit_stop,
-                        body_text=i18n.t("quit_native_text"),
-                        confirm_text=i18n.t("quit_confirm_yes"),
-                        cancel_text=i18n.t("quit_confirm_no"))
-                except Exception as exc:
-                    log(f"quit dialog failed ({type(exc).__name__}: {exc}); "
-                        f"falling back to native confirm")
-                try:
-                    import tkinter as _tk
-                    from tkinter import messagebox as _mb
-                    _root = _tk.Tk()
-                    _root.withdraw()
-                    _go = bool(_mb.askyesno(APP_NAME, i18n.t("quit_native_text")))
-                    _root.destroy()
-                    return {"go": _go, "stop_service": bool(CFG.get("quit_stop_dsh", False))}
-                except Exception as exc2:
-                    # Tk 运行时缺失 / 会话不可交互：这**不是**用户作答，交给调用方放行。
-                    log(f"native confirm failed ({type(exc2).__name__}: {exc2})")
-                    return None
-
-            choice = ui_post(_confirm)
-        except Exception as exc:
-            log(f"quit confirm could not be marshalled ({type(exc).__name__}: {exc})")
-            return True, False         # 链路不可用 ⇒ 放行退出，服务不动
-        if choice is None:
-            log("quit confirm unavailable; quitting without stopping the service")
-            return True, False         # 同上：弹窗链路整个不可用
-        if not choice.get("go"):
-            log("quit cancelled by user")
-            return False, False        # 用户明确取消 ⇒ 不退出（确认框照旧有效）
-        return True, bool(choice.get("stop_service"))
-
-    _proceed, stop_dsh = _decide_quit()   # 持久化已随勾选动作完成
-    if not _proceed:
-        return
-    perform_quit(stop_dsh, icon=icon)
+        return None
+    if not _QUIT_DIALOG_LOCK.acquire(blocking=False):
+        log("quit ignored: confirm dialog already active")
+        return None
+    try:
+        thread = threading.Thread(
+            target=_quit_worker,
+            args=(icon,),
+            name="dsh-quit",
+            daemon=True,
+        )
+        _QUIT_THREAD = thread
+        thread.start()
+        return thread
+    except Exception:
+        _QUIT_DIALOG_LOCK.release()
+        raise
 
 
 def perform_quit(stop_dsh: bool, icon=None) -> None:
@@ -1867,27 +1966,34 @@ def perform_quit(stop_dsh: bool, icon=None) -> None:
 
     ``icon=`` 供测试/调用方传入当前托盘对象；缺省用模块级 ``TRAY_ICON``。
     """
-    # G4.2 条款 4/5：服务放行是合法状态——只有勾选「同时停止」才停 dsh。
-    current = state_copy()
-    pids = set()
-    if stop_dsh:
-        if current.get("pid"):
-            pids.add(int(current["pid"]))
-        if MANAGED_PROCESS is not None and MANAGED_PROCESS.poll() is None:
-            pids.add(int(MANAGED_PROCESS.pid))
-    else:
-        log("quit: dsh service left running (released by user choice)")
     # 收尾必须在 icon.stop() 之前同步做完：本进程一退出，daemon 线程立刻消失。
-    # 这里给 dsh 最多 GRACEFUL_STOP_WAIT_SEC 秒优雅退出（Ctrl+C → dispose →
-    # ReMe 冲刷）；投不出去或超时会自动退回 taskkill /F。
-    # 代价：托盘图标会多停留几秒，这是刻意的。
+    # 先置 STOP_EVENT 通知后台启停任务中止，再协调 ACTION_LOCK 防止并发启停残留孤儿进程。
     STOP_EVENT.set()
-    if pids:
-        set_state(phase="stopping", message=i18n.t("notify_stopping"))
-        update_menu()
-    log(f"quit requested; graceful stop pids={sorted(pids)}")
-    if pids:
-        stop_process_group(pids)
+    action_acquired = ACTION_LOCK.acquire(timeout=GRACEFUL_STOP_WAIT_SEC + 2.0)
+    pids = set()
+    try:
+        current = state_copy()
+        if stop_dsh:
+            if current.get("pid"):
+                pids.add(int(current["pid"]))
+            if MANAGED_PROCESS is not None and MANAGED_PROCESS.poll() is None:
+                pids.add(int(MANAGED_PROCESS.pid))
+            # 同时采集监听端口的实际服务进程（如 node.exe），避免外层 cmd.exe 先退出留下孤儿进程。
+            port = url_port(current.get("url", ""))
+            if port:
+                pids.update(listener_pids_for_port(port))
+        else:
+            log("quit: dsh service left running (released by user choice)")
+        if pids:
+            set_state(phase="stopping", message=i18n.t("notify_stopping"))
+            update_menu()
+        log(f"quit requested; graceful stop pids={sorted(pids)}")
+        if pids:
+            stop_process_group(pids)
+        _close_dsh_output_file()
+    finally:
+        if action_acquired:
+            ACTION_LOCK.release()
     target_icon = icon if icon is not None else TRAY_ICON
     if target_icon is not None:
         target_icon.stop()
@@ -1895,9 +2001,6 @@ def perform_quit(stop_dsh: bool, icon=None) -> None:
         log("quit: managed dsh stopped")
     if PENDING_UPDATE_CMD:
         # 本进程退出后由脚本接管：等待 → robocopy 铺新版 → 重启新 exe → 自删。
-        # 走 update_helper 的收尾件，不用 os.system('start …')：后者经 cmd 新建控制台，
-        # 本进程是没有控制台的 GUI，退出时桌面会闪一下黑框；它还是 shell 字符串插值。
-        # 该件用 CREATE_NO_WINDOW|DETACHED_PROCESS 让脚本脱离父进程继续跑完替换。
         if not update_helper.launch_pending_cmd(PENDING_UPDATE_CMD, log=log):
             log("quit: pending update script was NOT launched")
 
@@ -1932,6 +2035,16 @@ def check_update_menu(_icon=None, _item=None):
     update_ui.run_check_flow(check, notify, VERSION, lang=i18n.current_lang(),
                              on_result=lambda _result: update_menu())
 
+_UPDATE_DOWNLOAD_LOCK = threading.Lock()
+
+
+def _download_update_runner(latest):
+    try:
+        _download_update_worker(latest)
+    finally:
+        _UPDATE_DOWNLOAD_LOCK.release()
+
+
 def download_update_menu(_icon=None, _item=None):
     """托盘「下载并更新」：统一交互（模板 update_ui）——立即弹窗 + 进度条 + 两个选项。
 
@@ -1940,9 +2053,22 @@ def download_update_menu(_icon=None, _item=None):
     """
     latest = LATEST_VERSION
     if not latest or not getattr(sys, "frozen", False):
-        return
-    threading.Thread(target=_download_update_worker, args=(latest,),
-                     name="dsh-update-download", daemon=True).start()
+        return None
+    if not _UPDATE_DOWNLOAD_LOCK.acquire(blocking=False):
+        log("update download ignored: already in progress")
+        return None
+    try:
+        thread = threading.Thread(
+            target=_download_update_runner,
+            args=(latest,),
+            name="dsh-update-download",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+    except Exception:
+        _UPDATE_DOWNLOAD_LOCK.release()
+        raise
 
 
 def _ask_update_choice(download):
@@ -2280,39 +2406,63 @@ def open_report(path):
 
 
 # ---- 升级记录：一个升级批次一个 Markdown，追加不覆盖 -----------------------
+_UPGRADE_RECORD_LOCK = threading.Lock()
 _UPGRADE_RECORD = {"path": None}
+_SAFE_RECORD_TOKEN_RE = re.compile(r"[^0-9A-Za-z._-]+")
+
+
+def _sanitize_record_token(value):
+    raw = str(value or "").strip()
+    cleaned = _SAFE_RECORD_TOKEN_RE.sub("_", raw).strip("._-")
+    return cleaned or "unknown"
 
 
 def _record_path_for(from_version, to_version):
     ts = time.strftime("%Y%m%d-%H%M%S")
     return DSH_UPGRADE_RECORD_DIR / ("%s-%s-to-%s.md" % (
-        ts, from_version or "unknown", to_version or "unknown"))
+        ts, _sanitize_record_token(from_version), _sanitize_record_token(to_version)))
+
+
+def _unique_record_path(from_version, to_version):
+    base = _record_path_for(from_version, to_version)
+    if not base.exists():
+        return base
+    stem = base.stem
+    for idx in range(2, 1000):
+        alt = base.with_name(f"{stem}-{idx}{base.suffix}")
+        if not alt.exists():
+            return alt
+    return base.with_name(f"{stem}-{int(time.time() * 1000)}{base.suffix}")
 
 
 def start_upgrade_record(from_version, to_version):
-    """开一个升级批次记录（写表头）；返回路径。"""
-    path = _record_path_for(from_version, to_version)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        "# " + i18n.t("record_title"),
-        "",
-        "- " + i18n.t("record_current") + ": " + (from_version or i18n.t("menu_dsh_version_missing")),
-        "- " + i18n.t("record_target") + ": " + (to_version or ""),
-        "- " + i18n.t("record_started_at") + ": " + time.strftime("%Y-%m-%d %H:%M:%S"),
-        "",
-    ]
-    path.write_text("\n".join(lines), encoding="utf-8")
-    _UPGRADE_RECORD["path"] = path
-    return path
+    """开一个升级批次记录（写表头）；返回该批次独立路径。"""
+    with _UPGRADE_RECORD_LOCK:
+        DSH_UPGRADE_RECORD_DIR.mkdir(parents=True, exist_ok=True)
+        path = _unique_record_path(from_version, to_version)
+        lines = [
+            "# " + i18n.t("record_title"),
+            "",
+            "- " + i18n.t("record_current") + ": " + (from_version or i18n.t("menu_dsh_version_missing")),
+            "- " + i18n.t("record_target") + ": " + (to_version or ""),
+            "- " + i18n.t("record_started_at") + ": " + time.strftime("%Y-%m-%d %H:%M:%S"),
+            "",
+        ]
+        path.write_text("\n".join(lines), encoding="utf-8")
+        _UPGRADE_RECORD["path"] = path
+        return path
 
 
-def append_record(section, content):
-    """追加到当前批次记录；没有批次时按当前版本开一个。"""
-    path = _UPGRADE_RECORD["path"] or _record_path_for(dsh_install_version(), "")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write("\n## %s\n%s\n" % (section, content))
-    return path
+def append_record(section, content, record_path=None):
+    """追加到指定升级批次记录；未传 record_path 时回退最近一次批次或新建记录。"""
+    with _UPGRADE_RECORD_LOCK:
+        path = Path(record_path) if record_path is not None else (
+            _UPGRADE_RECORD["path"] or _record_path_for(dsh_install_version(), "")
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write("\n## %s\n%s\n" % (section, content))
+        return path
 
 
 def _record_summary(data):
@@ -2334,17 +2484,34 @@ def _record_summary(data):
 # ---- 菜单接线 ---------------------------------------------------------------
 def _ask_target_version_dialog(current):
     """目标版本输入弹窗（默认填当前安装版本）；返回字符串或 None。"""
-    return simpledialog.askstring(
-        i18n.t("dlg_upgrade_target_title"),
-        i18n.t("dlg_upgrade_target_text", current or i18n.t("menu_dsh_version_missing")),
-        initialvalue=current or "",
-    )
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        return simpledialog.askstring(
+            i18n.t("dlg_upgrade_target_title"),
+            i18n.t("dlg_upgrade_target_text", current or i18n.t("menu_dsh_version_missing")),
+            initialvalue=current or "",
+            parent=root,
+        )
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
 
 
-def check_upgrade_compatibility_menu(_icon=None, _item=None):
-    """托盘「检查插件兼容性」：静态检查 → HTML 报告 → 浏览器打开，全程后台线程。"""
+def _check_upgrade_compatibility_flow():
     current = dsh_install_version() or ""
-    target = ui_post(lambda: _ask_target_version_dialog(current))
+    try:
+        target = ui_post(lambda: _ask_target_version_dialog(current))
+    except Exception as exc:  # noqa: BLE001
+        log(f"upgrade target dialog failed: {exc}")
+        notify(i18n.t("notify_upgrade_check_failed", exc))
+        return
     if not target or not str(target).strip():
         return
     target = str(target).strip()
@@ -2352,18 +2519,28 @@ def check_upgrade_compatibility_menu(_icon=None, _item=None):
         notify(i18n.t("notify_upgrade_target_invalid", target))
         return
     notify(i18n.t("notify_upgrade_checking"))
-    start_upgrade_record(current, target)
-    threading.Thread(target=_compat_check_worker, args=(target,),
-                     name="dsh-compat-check", daemon=True).start()
+    record_path = start_upgrade_record(current, target)
+    _compat_check_worker(target, record_path=record_path)
 
 
-def _compat_check_worker(target):
+def check_upgrade_compatibility_menu(_icon=None, _item=None):
+    """托盘「检查插件兼容性」：异步弹出输入框并执行静态检查 → HTML 报告 → 浏览器打开。"""
+    thread = threading.Thread(
+        target=_check_upgrade_compatibility_flow,
+        name="dsh-compat-check",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def _compat_check_worker(target, record_path=None):
     try:
         data = check_plugin_compatibility(target)
         # 运行态校验（dsh --version）是 Node 冷启动，只在这条后台线程里做。
         data["runtime_version"] = dsh_cli_version()
         path = save_report(build_report_html(data))
-        append_record(i18n.t("record_section_check"), _record_summary(data))
+        append_record(i18n.t("record_section_check"), _record_summary(data), record_path=record_path)
         open_report(path)
         notify(i18n.t("notify_upgrade_report_ready", path))
         update_menu()
@@ -2372,10 +2549,14 @@ def _compat_check_worker(target):
         notify(i18n.t("notify_upgrade_check_failed", exc))
 
 
-def copy_upgrade_command_menu(_icon=None, _item=None):
-    """托盘「复制升级命令」：显式版本号的 npm 全局安装命令（不依赖 latest 通道）。"""
+def _copy_upgrade_command_flow():
     current = dsh_install_version() or ""
-    target = ui_post(lambda: _ask_target_version_dialog(current))
+    try:
+        target = ui_post(lambda: _ask_target_version_dialog(current))
+    except Exception as exc:  # noqa: BLE001
+        log(f"upgrade target dialog failed: {exc}")
+        notify(i18n.t("notify_copy_failed", exc))
+        return
     if not target or not str(target).strip():
         return
     target = str(target).strip()
@@ -2383,9 +2564,20 @@ def copy_upgrade_command_menu(_icon=None, _item=None):
         notify(i18n.t("notify_upgrade_target_invalid", target))
         return
     cmd = 'npm i -g "@deepseek-ai/dsh@%s"' % target
-    start_upgrade_record(current, target)
-    append_record(i18n.t("record_section_command"), cmd)
+    record_path = start_upgrade_record(current, target)
+    append_record(i18n.t("record_section_command"), cmd, record_path=record_path)
     ui_post(lambda: _copy_text(cmd, "notify_cmd_copied"))
+
+
+def copy_upgrade_command_menu(_icon=None, _item=None):
+    """托盘「复制升级命令」：异步弹出输入框并复制显式版本号的 npm 全局安装命令。"""
+    thread = threading.Thread(
+        target=_copy_upgrade_command_flow,
+        name="dsh-copy-upgrade-cmd",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def open_upgrade_guide(_icon=None, _item=None):
@@ -2468,42 +2660,11 @@ def build_menu():
     )
 
 
-def _mutex_name_is_valid(app_id):
-    """互斥体名合法性 = 模板探针 + ERROR_ACCESS_DENIED 容错。
-
-    模板 `tray_kit.mutex_name_is_valid` 把 ERROR_ACCESS_DENIED(5) 判成非法，但
-    **err=5 恰恰证明内核认得这个名字**：互斥体已存在，只是被另一个完整性级别更高
-    的进程持有、当前进程（典型：DSH sandbox 给工作区打了 Low 强制完整性标签，
-    release\\ 里的 exe 以 Low 运行）没权限打开。这与 ERROR_ALREADY_EXISTS(183)
-    同为「名字合法」；真正的「名字非法」是 ERROR_INVALID_NAME(1200)，不会混淆。
-    不修模板（submodule），只在冒烟这一侧补一次同源探针。
-    """
-    if tray_kit.mutex_name_is_valid(app_id):
-        return True
-    # 模板判非法 → 补一次探针。名字形状仍由模板的 mutex_name_ok 判定（单一真源）；
-    # 名字串按模板 `_derive_mutex_name` 的口径重建（该函数未导出，无法直接调用）。
-    name = "Local\\%s-single-instance" % app_id
-    if not tray_kit.mutex_name_ok(name):
-        return False
-    import ctypes
-    from ctypes import wintypes
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-    k32.CreateMutexW.restype = wintypes.HANDLE
-    ctypes.set_last_error(0)
-    handle = k32.CreateMutexW(None, False, name)
-    err = ctypes.get_last_error()
-    if handle:
-        k32.CloseHandle(handle)
-    return bool(handle) or err in (183, 5)   # ERROR_ALREADY_EXISTS / ERROR_ACCESS_DENIED
-
-
 def smoke():
     """构建冒烟测试：验证依赖、配置、守卫探针和 dsh 命令发现，不启动常驻服务。"""
     try:
-        # D3.1 / 判据·smoke不绕 守卫覆盖探针：名字合法性（不占锁、不弹窗）。守卫坏了 3 个月
-        # 而构建全绿的根因就是探针缺失——冒烟必须与运行期守卫问同一个名字。
-        if not _mutex_name_is_valid(APP_ID):
+        # 守卫覆盖探针：名字合法性（不占锁、不弹窗），与运行期守卫问同一个名字。
+        if not tray_kit.mutex_name_is_valid(APP_ID):
             raise RuntimeError("mutex name is illegal for %s" % APP_ID)
         command = resolve_dsh_command()
         if not command:
@@ -2659,27 +2820,22 @@ def request_show_existing() -> int:
 
     本工具没有设置窗口，所以没有可前置的窗口；写失败也静默返回 0。
     """
-    try:
-        SHOW_REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SHOW_REQUEST_PATH.write_text(time.strftime("%Y-%m-%dT%H:%M:%S\n"), encoding="utf-8")
+    if tray_kit.request_show_existing(
+        SHOW_REQUEST_PATH.parent,
+        payload=time.strftime("%Y-%m-%dT%H:%M:%S\n"),
+        log=log,
+    ):
         log(f"duplicate instance: asked the resident instance to show the balloon ({SHOW_REQUEST_PATH})")
-    except OSError as exc:
-        log(f"duplicate instance: cannot write {SHOW_REQUEST_PATH}: {exc}")
     return 0
 
 
 def consume_show_request() -> bool:
     """常驻实例侧：消费 show.request → 删文件并弹一次「dsh-helper 已在运行」气泡。"""
-    try:
-        if not SHOW_REQUEST_PATH.exists():
-            return False
-        SHOW_REQUEST_PATH.unlink()
-    except OSError as exc:  # noqa: BLE001 - 读不到就下一轮再看
-        log(f"show request unreadable: {exc}")
-        return False
-    log("duplicate instance: showing the already-running balloon")
-    notify(i18n.t("dup_running_short"))
-    return True
+    def _on_show():
+        log("duplicate instance: showing the already-running balloon")
+        notify(i18n.t("dup_running_short"))
+
+    return tray_kit.consume_show_request(SHOW_REQUEST_PATH, _on_show, log=log)
 
 
 def main() -> int:
@@ -2687,6 +2843,7 @@ def main() -> int:
     if not tray_kit.acquire_single_instance("dsh-helper", log=log):
         # 第二个实例：不弹模态框（1.8.4 体验修复），只写请求让常驻实例提示一句。
         return request_show_existing()
+    tray_kit.clear_stale_show_request(SHOW_REQUEST_PATH.parent, log=log)
     log(f"startup {APP_NAME} v{VERSION} (pid {os.getpid()})")
     # 判据·启动自证（§4.1.38 的**唯一正本样例**，勿自创变体）：`startup` 行之后紧跟两行
     # **解析后**的数据根与配置路径。为什么值得：`python -c` / heredoc 探针**不落盘**，
@@ -2713,9 +2870,9 @@ def main() -> int:
     # 收尾：更新脚本在托盘退出后才跑，要是被打断（重启/被杀/半路消失），那份解压好的
     # 整包（实测 ~50MB/次）就烂在 %TEMP% 里没人知道——启动扫一次。只清一小时前的：
     # 正在进行的更新，其暂存目录是刚建的。清扫失败不抛，拦不住启动。
-    swept = update_helper.sweep_stale_update_dirs()
+    swept = update_helper.sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])
     if swept:
-        log(f"update housekeeping: swept {swept} stale update dir(s) from TEMP")
+        log(f"update housekeeping: swept {swept} stale update dir(s)")
     # 收尾：上次更新失败的通知也只能等下次启动说（更新脚本自删了）。marker 读一次即删，
     # 所以先取出来；托盘还没建、通知发不出去，先留在闭包里，到 setup_tray 再发。
     # 模板返回的是中文人话串（详情它已自己写进 update.log），这里只取"失败过"这个事实，

@@ -65,14 +65,21 @@ SECOND_LINE = "second line after parent handle closed"
 
 # ---------------- ① 启动契约：stdout 重定向到文件，不是 PIPE ----------------
 main.set_state(phase="starting", url="", pid=None, managed=True, last_output=[])
-proc, log_path = main.spawn_managed_dsh([sys.executable, "-u", "-c", FAKE_DSH])
+proc, log_path, start_offset = main.spawn_managed_dsh([sys.executable, "-u", "-c", FAKE_DSH])
 check("log path is <LOG_DIR>/dsh-output.log",
       log_path == main.LOG_DIR / "dsh-output.log", log_path)
+check("start_offset is a non-negative int",
+      isinstance(start_offset, int) and start_offset >= 0, repr(start_offset))
 check("stdout is NOT a pipe (proc.stdout is None)", proc.stdout is None, proc.stdout)
 check("parent holds the redirected file object", main._DSH_OUTPUT_FILE is not None)
 
-# 与 start_impl 同一条路径：tail 线程读新增输出。
-tail = threading.Thread(target=main.tail_process_output, args=(log_path, proc), daemon=True)
+# 与 start_impl 同一条路径：tail 线程从 start_offset 读新增输出。
+tail = threading.Thread(
+    target=main.tail_process_output,
+    args=(log_path, proc),
+    kwargs={"start_offset": start_offset},
+    daemon=True,
+)
 tail.start()
 
 try:
