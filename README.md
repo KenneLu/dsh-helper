@@ -1,21 +1,18 @@
-# dsh-helper v1.8.13
+# dsh-helper v1.8.15
 
 **English** | [简体中文](README.zh-CN.md)
 
-Windows tray tool that manages DeepSeek Harness's `dsh web` from a right-click menu: start, stop, restart, open the panel, copy the panel URL, and status refresh. Status refresh runs every 1 minute by default and is adjustable from the menu. The port is fixed at `3080` by default (the official `dsh web` fallback port); only when that port is taken does the current launch fall back to an automatic port.
+Windows tray tool that manages DeepSeek Harness's `dsh web` from a right-click menu: start, stop, restart, open the panel, copy the panel URL, inspect the installed `dsh` version and upgrade compatibility, and refresh status. Status refresh runs every 1 minute by default and is adjustable from the menu. The port is fixed at `3080` by default (the official `dsh web` fallback port); only when that port is taken does the current launch fall back to an automatic port.
 
-Unreleased (not yet versioned — dev work lands as local commits; the version changes only at release time):
+Key capabilities:
 
-- **Startup hardening (1.8.4)**: a blocked/unwritable log path can no longer crash startup (tool-side fail-open: no-op logger + `log init failed` on stderr); a second instance no longer shows a modal — it writes `show.request` and exits silently, and the resident instance answers with an "already running" balloon; a denied tray creation now shows a readable MessageBoxW (restricted terminal/sandbox/remote session, start from File Explorer) plus a best-effort crash log and exit code 2 instead of a raw traceback. Menu/locale text spacing was audited against the Chinese↔Latin rule.
-- **Bilingual UI**: the tray menu, notifications, dialogs, status lines and error messages now go through the family `template/i18n` module, with `locales/zh.json` as the base table and `locales/en.json` falling back to Chinese for missing keys. A **"Language / 语言"** item in the preferences section toggles between the two; the choice is saved to `config.json` (`language`, default `auto` = follow Windows UI language) and the menu is rebuilt immediately. Data such as paths, the service name and `dsh.cmd` is intentionally not translated.
-- **Autostart (G4.1)**: the inline registry code was replaced by the family template module `template/autostart`. Packaged builds now point the Run key at the stable install location (`%LOCALAPPDATA%\dsh-helper\app\dsh-helper.exe`) when it exists, and fall back to the current exe otherwise. On every start `migrate_autostart()` repairs a Run key whose exe has disappeared (e.g. an old package folder was deleted). The autostart state is no longer mirrored into `config.json` — the registry is the single source of truth (数据·单一真源).
-- **Template modules via a git submodule borrow (no local copies)**: the `src/template/` copies are retired; the repo now carries a submodule borrow pinned to `diy-tool-kit`, so the family modules (`appconfig`, `paths`, `autostart`, `i18n`, `icons`, `tray_kit`, ...) have exactly one source. Tool-difference parameters live 1:1 in the tool-owned card `src/app_params.py`, which `template.appconfig` imports at runtime; `VERSION` stays in `src/main.py` as the single source. `build.bat` drops the retired `conformance_check.py` temp-leak gate and keeps the `sync_check.py` borrow check.
-
-Added in 1.7.0:
-
-- **Online updates**: menu items "Check for dsh-helper updates" and "Download and update dsh-helper" — also auto-checked at startup (24-hour throttle). Downloads come from GitHub Releases (zip + sha256 verified); after you quit the tray, the update is applied automatically and the new version restarts.
-- **User data area**: config and logs live in `%LOCALAPPDATA%\dsh-helper\` (`config.json` + `log\`); a pre-1.7 config.json next to the exe is migrated automatically on first run. Logs rotate at 1 MB × 3 backups, with an "Open log folder" menu item.
-- **Panel URL masking**: the token is shown as `••••••` in the menu; the full URL (including the token) is only available via "Copy panel URL", which sits directly under the URL line.
+- **Managed process resilience**: managed `dsh web` stdout/stderr is redirected to `%LOCALAPPDATA%\dsh-helper\logs\dsh-output.log` and tailed asynchronously so exiting `dsh-helper` never breaks the pipe or triggers Node `EPIPE` crashes in `dsh`.
+- **DSH version & upgrade assistant**: displays the current `dsh` version in the tray menu, runs offline plugin compatibility checks (`engines.dsh` / `peerDependencies`) against target versions, generates an upgrade checklist report, and opens the local upgrade guide (`doc/dsh-upgrade-guide.md`).
+- **Startup hardening**: a blocked or unwritable log path falls back safely instead of crashing startup; a second instance writes `show.request` and exits silently so the resident instance notifies the user; denied tray creation shows a readable dialog and writes a crash log (`logs/crash/`, falling back to `%TEMP%\dsh-helper\crash\`).
+- **Bilingual UI**: the tray menu, notifications, dialogs, status lines, and error messages support Chinese and English via `locales/zh.json` and `locales/en.json`. The **"Language / 语言"** menu item toggles immediately and persists `language` in `config.json` (`auto` follows the Windows UI language).
+- **Autostart**: managed via per-user `HKCU\...\Run\dsh-helper`, preferring the stable install path (`%LOCALAPPDATA%\dsh-helper\app\dsh-helper.exe`) when present and automatically repairing stale paths on startup. The registry is the single source of truth; autostart is not duplicated in `config.json`.
+- **Online updates**: checks GitHub Releases (24-hour throttle on startup, or manual check via menu), downloads and verifies zip + sha256 with a progress dialog, and applies the replacement when the tray exits.
+- **User data area & Launch Token protection**: config and logs live in `%LOCALAPPDATA%\dsh-helper\` (`config.json` and `logs/`, rotated at 1 MB × 3 backups). Launch tokens are masked (`••••••`) across the tray menu, notifications, and logs; the full URL is kept only for browser launch and explicit **"Copy panel URL"**.
 
 ## Running
 
@@ -75,7 +72,7 @@ Icon states: grey whale and spout when dsh is not running; original blue whale w
 }
 ```
 
-Autostart is **not** stored here: its single source of truth is the `HKCU\...\Run\dsh-helper` registry value (数据·单一真源). `quit_stop_dsh` is the persisted "also stop dsh on quit" checkbox (default off). `language` is `auto` (follow the Windows UI language), `zh` or `en`; the "Language / 语言" menu item writes it.
+Autostart is **not** stored here: its single source of truth is the `HKCU\...\Run\dsh-helper` registry value. `quit_stop_dsh` is the persisted "also stop dsh on quit" checkbox (default off). `language` is `auto` (follow the Windows UI language), `zh`, or `en`, written by the "Language / 语言" menu item and preserved across configuration saves.
 
 `port` defaults to `3080` (the official dsh web fallback port, matching the VS Code extension). Before starting, the port is probed: free means it is used as-is; **taken means this launch falls back to a free port**, with the reason in the notification and log. `0` means never fix a port — dsh/the OS picks a free one each time. Avoid the Windows dynamic range (49152–65535) or a random ephemeral port may steal it.
 
@@ -87,27 +84,21 @@ An empty `dsh_cmd` means dsh is not configured yet. It is auto-detected on first
 
 ## Packaging
 
-Uses a fixed Python interpreter and PyInstaller (set via the `PY` variable at the top of `build.bat`):
+`build.bat` auto-detects Python (`PYTHON_EXE` if set, then `python` on `PATH`, then `py -3`) and builds with PyInstaller:
 
 ```text
 build.bat nopause
 ```
 
-`build.bat` runs a compile gate, builds an `onedir/noconsole` package into `release\dsh-helper-<version>\`, then runs `--smoke` to verify the dsh command and port decision (fixed port when free, otherwise automatic fallback). Each version builds into its own folder; an existing folder makes the build fail so every package is reproducible.
+`build.bat` runs syntax/i18n/unit checks and local update verification, builds an `onedir/noconsole` package into `release\dsh-helper-<version>\`, then runs `--smoke` to verify the dsh command and port selection. Local builds guard against overwriting the directory of a currently running instance.
 
-Official releases are built by CI: push a `v<semver>` tag (e.g. `v1.8.1`) and the release workflow publishes a zip + sha256 on GitHub Releases — the same layout the in-app updater consumes. The shipped exe is named `dsh-helper.exe` without a version (the autostart registry stores the full path; versions live in the zip/folder names).
+Official releases are built by CI: push a `v<semver>` tag (e.g. `v1.8.15`) and the release workflow publishes a zip + sha256 on GitHub Releases. The shipped executable is named `dsh-helper.exe` (without a version number), with version metadata embedded in the PE file properties.
 
-## Not yet enabled / known gaps
+## Current scope and limitations
 
-Documented per §落地·交付自查 (declare untriggered capabilities and their reasons):
-
-- **Stable install location (§稳定安装位自启-1) — not solved, only routed**: `paths.INSTALL_DIR`/`INSTALL_EXE` (`%LOCALAPPDATA%\dsh-helper\app\`) are defined and autostart prefers them, but nothing installs a build there yet (the updater still replaces the package in place). On a machine without that folder — the normal case today — `get_autostart_cmd()` falls back to the **versioned** `release\dsh-helper-<version>\dsh-helper.exe`, so changing/deleting that folder can still strand the Run key until the next start self-heals it. Full §稳定安装位自启-1 (updater installs into the stable folder) remains open.
-- **i18n coverage (§触发式能力·中英双语 i18n) — implemented, with a named residual**: the module is adopted and `--lang-audit` reports 0 Chinese literals outside the zh table in `src/main.py`, so every menu item, notification, dialog, status line and validation/error message in this tool is translated. Residual: the audit only scans `src/main.py`; text produced by other files (e.g. `tray_kit`'s built-in dialog wording when no override is passed, Python/Tk exception strings) is not covered. Anything not routed through `i18n.t()` falls back to Chinese — tracked here rather than silently claimed as done.
-- **Settings window (§触发式能力·设置窗口)**: preferences live in the tray menu only (autostart, start-on-launch, refresh interval, quit cleanup); there is no single settings dialog.
-- **`release.bat`**: does not exist. `tests/` does, as of 2026-09-19 - `tests/test_*.py` covers the single-instance guard, the real startup path, the i18n menu refresh, the update chain, UI marshalling and the quit fail-open path, and `build.bat` runs **every** one of them as a gate, so the frozen `--smoke` is no longer the only business check.
-- **Update pending idempotency**: `paths.process_pending_update()` exists but is not wired into startup, so an interrupted update swap is not retried.
-- **`service_link` (§服务唯一性 reference state machine)**: the template ships `template/service_link` (NONE → ADOPTED/OWNED → NONE); dsh-helper implements adoption and stop inline instead. Behavior passes review, but the shared state machine is not adopted.
-- **Quit-path fail-open (§稳定安装位自启-4 / tray_kit) - interim local form, template absorption pending**: when the dialog chain is unavailable (`Tk()` raises `TclError`, e.g. a hollowed `_internal/`), `quit_menu` logs one line and quits with `quit_stop_dsh=False` instead of silently refusing to exit. It is deliberately a local three-way decision inside `quit_menu`; the obligation is to call `tray_kit`'s unified form once it ships (see CHANGELOG `## Unreleased`).
+- **In-place updates**: the updater replaces files inside the current installation directory; automatic migration into `%LOCALAPPDATA%\dsh-helper\app\` is not yet implemented.
+- **Tray-only preferences**: configuration preferences (autostart, start-on-launch, refresh interval, language, quit cleanup) live in the tray menu rather than a separate settings window.
+- **Shared template**: `src/template/` is a git submodule shared across the helper tools; fresh clones require `git clone --recurse-submodules`. Tool-specific parameters live in `src/app_params.py`.
 
 ## FAQ
 

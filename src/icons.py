@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""构建工具的仓库根入口。
+r"""构建工具的仓库根入口。
 
-build.bat GATE 调 `python src\icons.py`：脚本目录（src）自动进 sys.path。
+build.bat 调用 `python src\icons.py`：脚本目录（src）自动进 sys.path。
 本文件为薄壳委派（不复制正本），正本升级即跟随。
 """
 import sys

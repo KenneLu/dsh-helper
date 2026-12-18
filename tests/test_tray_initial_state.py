@@ -10,8 +10,15 @@ refresh_state() 会在托盘创建前把 phase 置为 running，并把 running �
 本测试钉住 `initial_tray_state()`：只有 phase == running 才用 running 图，
 其余（stopped/starting/stopping/error）一律 stopped。
 """
+import os
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _cleanup import rmtree_cleanup, scratch_dir  # noqa: E402
+
+_TMP = scratch_dir("dsh-tray-init-")
+os.environ["DSH_HELPER_DATA_DIR"] = _TMP
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -27,15 +34,18 @@ def check(name, ok, detail=""):
         FAILS.append(name)
 
 
-for phase in ("running",):
-    main.set_state(phase=phase)
-    got = main.initial_tray_state()
-    check("%s -> running icon" % phase, got == "running", got)
+try:
+    for phase in ("running",):
+        main.set_state(phase=phase)
+        got = main.initial_tray_state()
+        check("%s -> running icon" % phase, got == "running", got)
 
-for phase in ("stopped", "starting", "stopping", "error"):
-    main.set_state(phase=phase)
-    got = main.initial_tray_state()
-    check("%s -> stopped icon" % phase, got == "stopped", got)
+    for phase in ("stopped", "starting", "stopping", "error"):
+        main.set_state(phase=phase)
+        got = main.initial_tray_state()
+        check("%s -> stopped icon" % phase, got == "stopped", got)
+finally:
+    check("temp dir cleaned up", rmtree_cleanup(_TMP), _TMP)
 
 print("TRAY INITIAL STATE TEST " + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)
 sys.exit(1 if FAILS else 0)

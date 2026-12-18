@@ -24,11 +24,19 @@ for %%a in (%BUILD_ARGS%) do (
 )
 :args_done
 
-set PY=H:\Tools\Python\Python313\python.exe
-if not exist "%PY%" set PY=python
+rem Interpreter: honor PYTHON_EXE when set, otherwise probe PATH python and py -3.
+set "PY=%PYTHON_EXE%"
+if defined PY if not exist "%PY%" set "PY="
+if not defined PY (
+  python -c "import sys" >nul 2>nul && set "PY=python"
+)
+if not defined PY (
+  for /f "usebackq delims=" %%p in (`py -3 -c "import sys; print(sys.executable)" 2^>nul`) do set "PY=%%p"
+)
+if not defined PY set "PY=python"
 "%PY%" -c "import sys" >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] Python not found. Set PY=... at the top of build.bat.
+  echo [ERROR] Python not found. Set PYTHON_EXE or add python to PATH.
   if not defined NOPAUSE pause
   exit /b 1
 )
@@ -71,7 +79,7 @@ rem safe - files differ, and the frozen smoke pins DSH_HELPER_DATA_DIR and never
 rem takes the mutex. What IS unsafe is deleting/overwriting the dir a live instance
 rem runs from. The same guard must precede any manual rm of a release dir.
 set "RUNNING_EXE="
-for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "RUNNING_EXE=%%p"
+for /f "usebackq delims=" %%p in (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "RUNNING_EXE=%%p"
 set "RUNNING_DIR="
 if defined RUNNING_EXE for %%d in ("%RUNNING_EXE%") do set "RUNNING_DIR=%%~dpd"
 rem Normalize RUNNING_DIR so the compare below can match: %%~dpd (above) ends WITH a
@@ -161,24 +169,21 @@ rem borrow now pins the shared modules, so the copy-drift/leak audit machine is 
 rem ---------------------------------------------------------------------------
 set "DSH_HELPER_DATA_DIR=%CD%\build\test-data"
 echo [TEST] tests suite ...
-rem 门禁自证（放最前）：自证内部会 gate_save 覆盖基线、且会建注入目录。
-rem 放测试前跑完并回滚——注入目录不污染基线，也不掩测试期的泄漏。
+rem Run the temp-dir leak check self-verification first (it writes and rolls back its own probe).
 "%PY%" tests\temp_gate_selfcheck.py
 if errorlevel 1 (
-  echo [ERROR] gate self-check failed.
+  echo [ERROR] temp check self-verification failed.
   if not defined NOPAUSE pause
   exit /b 1
 )
-rem 临时目录泄漏门禁（temp_kit）：跑测试前后扫 %TEMP%\dsh-helper\（收窄：只认工具目录本身），本次新增 = 0。
-rem 判据只认「本次新增」——历史残留不算（那是存量清理的事）；update 暂存不算（归 update_helper）。
+rem Snapshot %TEMP%\dsh-helper\ before tests; verify zero new entries afterward.
 "%PY%" tests\temp_gate.py --save
 if errorlevel 1 (
   echo [ERROR] temp baseline failed.
   if not defined NOPAUSE pause
   exit /b 1
 )
-rem 先跑完所有测试，再统一跑门禁——**测试失败也要检查泄漏**（否则失败路径直接退出，
-rem 泄漏证据就跟着失败一起被跳过；先记 TESTFAIL，门禁跑完再一起红）。
+rem Run all test suites first, then verify the temp-dir leak check even if a test failed.
 set "TESTFAIL=0"
 for %%t in (tests\test_*.py) do (
   "%PY%" "%%t"
@@ -277,8 +282,11 @@ rmdir /s /q "build\dist_tmp" 2>nul
 copy /y config.json "%RELEASE_DIR%\config.json" >nul 2>nul
 if exist README.md copy /y README.md "%RELEASE_DIR%" >nul
 if exist README.zh-CN.md copy /y README.zh-CN.md "%RELEASE_DIR%" >nul
-rem The upgrade guide is opened from the tray menu (frozen mode: APP_DIR\doc).
-if exist doc xcopy /e /i /y doc "%RELEASE_DIR%\doc" >nul
+rem Ship only the user-facing upgrade guide (exclude internal design/self-check notes in doc\).
+if exist "doc\dsh-upgrade-guide.md" (
+  if not exist "%RELEASE_DIR%\doc" mkdir "%RELEASE_DIR%\doc"
+  copy /y "doc\dsh-upgrade-guide.md" "%RELEASE_DIR%\doc\dsh-upgrade-guide.md" >nul
+)
 
 rem Deliverable checks: exe + runtime - guards against a silently empty package.
 if not exist "%FROZEN_EXE%" (

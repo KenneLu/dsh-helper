@@ -3,6 +3,18 @@
 All notable changes to dsh-helper are documented here.
 The tagging convention matches the versions in this file.
 
+## Unreleased
+- **配置保存编码与原子落盘加固**：`save_config()` 改为带锁 UTF-8 原子写（自动创建父目录、同目录临时文件 + `os.replace`），保留磁盘已有的 `language` 及扩展字段，并移除旧版遗留的 `autostart` 键（同时清理出厂 `config.json` 中的 `autostart`）。
+- **Launch Token 全链路脱敏**：`append_output()` 日志与 `STATE["last_output"]`、`start_impl()` 通知气泡以及 `open_panel()` 日志统一经过 `tray_kit.mask_token()` 掩码处理，完整带 token 地址仅用于内存、打开浏览器与显式复制。
+- **构建与测试整理**：发布包 `doc/` 仅包含面向用户的 `dsh-upgrade-guide.md`；补充 `requirements.txt` 与 CI 隔离环境变量；修复 `src/icons.py` 原始文档串转义告警，修复 `tests/test_temp_kit.py` 时钟分辨率竞态与隔离保护，为 `tests/test_tray_initial_state.py` 补齐数据目录隔离。
+
+## 1.8.15
+- **托管 dsh 输出改为文件重定向 + 异步追踪**：托管 `dsh web` 的 stdout/stderr 重定向至 `logs/dsh-output.log` 并由后台线程追踪，消除退出 `dsh-helper` 时因管道关闭引发 Node `EPIPE` 崩溃的问题。
+- **临时目录与崩溃日志规范接入**：接入 `temp_kit`（临时目录统一归位至 `%TEMP%\dsh-helper\` 并启用四层清理；崩溃日志首选 `logs\crash\`，不可写时兜底 `%TEMP%\dsh-helper\crash\` 并排除在清扫之外）；日志目录支持旧 `log\` 自动迁移至 `logs\`。
+
+## 1.8.14
+- **dsh 版本展示与升级助手**：托盘菜单新增当前 `dsh` 版本显示；新增目标版本插件兼容性离线检查（基于 `engines.dsh` 与 `peerDependencies` semver 范围）、升级核对报告生成以及本地升级指南入口（`doc/dsh-upgrade-guide.md`）。
+
 ## 1.8.13
 - **更新模板引用到 diy-tool-kit `55f627e`**（2026-11-05）：模板 `update_ui` 确立模态下载对话框约定——调用方不得加固定业务超时；`ota_test` 断言加固（防 `**kwargs` 绕过、改用 `VAR_KEYWORD` 判定）。无运行时功能变更。VERSION 1.8.12 -> 1.8.13。
 
@@ -28,13 +40,11 @@ The tagging convention matches the versions in this file.
 - Template pointer upgraded to diy-tool-kit v1.0.0 (docs split + CLI/tray guidance).
 
 ## 1.8.4
+- **Template modules migrated from copied files to a git submodule**: `src/template/` switched to the shared template git submodule, with tool-specific parameters kept in `src/app_params.py`.
 - **Startup hardening** (2026-10-20): the module-level log init is now fail-open (no-op logger + `log init failed` on stderr) so a blocked/unwritable log path cannot crash startup; duplicate launches are silent (the second instance writes `show.request` and returns 0, the resident instance consumes it and shows an "already running" balloon; `warn_duplicate_instance` is kept as an exception fallback only); a denied tray creation (`TRAY_ICON.run()` raising, e.g. PermissionError in a restricted terminal/sandbox/remote session) now produces a readable MessageBoxW (start from File Explorer / restart Explorer), a best-effort crash log (log dir -> program dir -> %TEMP%) and exit code 2 instead of a raw traceback, and the top-level handler does the same for any other startup exception; headless entries (`--smoke`, `--lang-audit`) never show dialogs. Added tests: `test_log_failopen.py`, `test_show_request.py`, `test_startup_guard.py`. Unicode spacing audit: 0 violations in main.py; the 7 zh.json matches are number+unit (5秒/1分钟) or placeholders/commands and are left unchanged by the rule. VERSION 1.8.3 -> 1.8.4.
 
 ## 1.8.5
 - **CI-only hotfix for the 1.8.4 release gate** (2026-10-20): `tests/test_startup_guard.py` asserted the Chinese readable-startup text, but GitHub Actions runners detect the UI language as English, so the localized message was English and the test failed on the tag build (the same test passes on a zh-CN machine). The test now pins the interface language to `zh` explicitly before asserting; product localization itself remains covered by `test_i18n`. No runtime behavior change. VERSION 1.8.4 -> 1.8.5.
-
-## Unreleased
-- **Template modules migrated from copied files to a git submodule borrow** (2026-10-19, Wave 2): the `src/template/` copies are retired and replaced by `git submodule add https://github.com/KenneLu/my-diy-tool-template.git src/template`, pinned at the kit commit `c600cec` (one source for all family modules; the borrow lives outside the two-step copy/sync cycle). Tool-difference parameters moved 1:1 into the tool-owned card `src/app_params.py` (`template.appconfig` reads it at runtime via `try: import app_params`; `ICON_STATE_ARTISTS` still consumes `src/icon_pipeline.py`). `VERSION` is deliberately **not** in the card - `src/main.py` remains the single source. `build.bat`: retired the `conformance_check.py` temp-leak segment that went away with the copy model, kept the `sync_check.py` borrow gate (pointer-lag / private-edit), and added `src\app_params.py` to the compile gate. README wording updated. No runtime behavior change.
 
 ## 1.8.3
 - **Semantic IDs across docs, comments and bat annotations** (2026-10-08, W9): single-letter reference codes (criterion IDs, spec section anchors, checklist entry IDs, bat step tags) replaced with semantic names throughout; machine-facing checker interface now uses kebab-case slugs. Documentation/comment/naming layer only - no runtime behavior change; gate re-run green (conformance 0 FAIL, sync 0 drift, full-suite compile pass).

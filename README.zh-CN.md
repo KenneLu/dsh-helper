@@ -1,21 +1,18 @@
-# dsh-helper v1.8.13
+# dsh-helper v1.8.15
 
 [English](README.md) | **简体中文**
 
-Windows 托盘工具，用右键菜单管理 DeepSeek Harness 的 `dsh web`：启动、停止、重启、打开面板、复制面板地址和状态刷新。状态刷新默认每 1 分钟执行一次，可在菜单中调整；端口默认固定 `3080`（dsh web 官方兜底端口），仅当该端口已被占用时，本次启动回退为自动端口。
+Windows 托盘工具，用右键菜单管理 DeepSeek Harness 的 `dsh web`：启动、停止、重启、打开面板、复制面板地址、查看 `dsh` 版本与升级兼容性检查，以及定时刷新状态。状态刷新默认每 1 分钟执行一次，可在菜单中调整；端口默认固定 `3080`（`dsh web` 官方兜底端口），仅当该端口已被占用时，本次启动回退为自动端口。
 
-未发版（开发期只做本地 commit，版本号只在发版时改）：
+核心能力：
 
-- **启动健壮性（1.8.4）**：日志路径被占用/不可写不再崩启动（工具侧 fail-open：无操作 logger + stderr 打 `log init failed`）；第二个实例不再弹模态框——写 `show.request` 后静默退出，常驻实例用「已在运行」气泡回应；托盘创建被拒时弹可读 MessageBoxW（受限终端/沙箱/远程会话，请从文件资源管理器启动）并尽力写崩溃日志、退出码 2，不再裸抛 traceback；菜单/词条文案按「汉字与拉丁字母之间一个半角空格」规则做了全量审计。
-- **中英双语界面**：托盘菜单、通知、弹窗、状态行与错误信息全部走家族模板件 `template/i18n`，`locales/zh.json` 为基准表、`locales/en.json` 缺失键回退中文。偏好区新增 **「语言 / Language」** 项，一键切换并写入 `config.json` 的 `language`（默认 `auto`＝跟随 Windows UI 语言），切换后**立即重建菜单**。路径、服务名、`dsh.cmd` 等数据不参与翻译。
-- **开机自启（G4.1）**：内联注册表代码改为家族模板件 `template/autostart`。打包态优先指向稳定安装位（`%LOCALAPPDATA%\dsh-helper\app\dsh-helper.exe`，存在时），否则退回当前 exe；每次启动都会执行 `migrate_autostart()`，把指向"已消失的 exe"（旧包目录被删）的 Run 键静默修回正确路径。自启状态不再镜像进 `config.json`——注册表是唯一真源（数据·单一真源）。
-- **模板件改走 git submodule 借条（不再本地拷贝）**：`src/template/` 下的拷贝已摘除，改为钉住 `diy-tool-kit` 的 submodule 借条，家族模块（`appconfig`、`paths`、`autostart`、`i18n`、`icons`、`tray_kit` 等）只有一份来源。工具差异参数 1:1 收敛到工具自持的参数卡 `src/app_params.py`，由 `template.appconfig` 运行时导入覆盖；`VERSION` 仍是 `src/main.py` 单一事实源。`build.bat` 删除随拷贝模式退休的 `conformance_check.py` 临时泄漏门禁，保留 `sync_check.py` 借条检查。
-
-1.7.0 起的补充能力：
-
-- **在线更新**：菜单「检查 dsh-helper 更新」「下载并更新 dsh-helper」——启动时也会自动检查（24 小时节流）。下载走 GitHub Releases（zip + sha256 校验），退出托盘后自动完成替换并重启新版本。
-- **数据区**：配置与日志住在 `%LOCALAPPDATA%\dsh-helper\`（`config.json` + `log\`）；1.6 及更早版本放在 exe 旁的旧配置会在首次运行时自动迁移。日志按 1MB×3 滚动，菜单「打开日志目录」直达。
-- **面板地址掩码**：菜单里 token 显示为 `••••••`；完整地址（含 token）只通过地址行正下方的「复制面板地址」获取。
+- **托管进程防断管**：托管 `dsh web` 的标准输出与错误输出重定向到 `%LOCALAPPDATA%\dsh-helper\logs\dsh-output.log` 并异步追踪，退出 `dsh-helper` 不会破坏管道或导致 `dsh` 因 `EPIPE` 异常退出。
+- **dsh 版本与升级助手**：托盘菜单展示当前已安装的 `dsh` 版本，支持离线检查目标版本的插件兼容性（`engines.dsh` / `peerDependencies`）、生成升级核对报告并打开升级指南（`doc/dsh-upgrade-guide.md`）。
+- **启动健壮性**：日志路径被占用或不可写时安全降级，不阻断启动；重复启动写入 `show.request` 后静默退出，由常驻实例气泡提醒；托盘创建失败时展示可读提示并落盘崩溃日志（`logs/crash/`，不可写时兜底到 `%TEMP%\dsh-helper\crash\`）。
+- **中英双语界面**：菜单、通知、弹窗、状态行与错误提示基于 `locales/zh.json` 与 `locales/en.json`，通过「语言 / Language」菜单项即时切换并保存到 `config.json`（`language`，默认 `auto` 跟随 Windows 界面语言）。
+- **开机自启**：使用当前用户注册表 `HKCU\...\Run\dsh-helper`，打包态优先指向稳定安装位（`%LOCALAPPDATA%\dsh-helper\app\dsh-helper.exe`），并在启动时自动修复已失效的旧路径；自启状态仅以注册表为准，不写入 `config.json`。
+- **在线更新**：支持启动时 24 小时节流检查与手动检查 GitHub Releases，下载并校验 zip 与 sha256，提供统一进度弹窗并在退出托盘时自动替换重启。
+- **数据区与 Launch Token 保护**：配置与日志位于 `%LOCALAPPDATA%\dsh-helper\`（`config.json` 与 `logs/`，日志按 1MB×3 轮转）。Launch Token 在托盘菜单、系统通知和日志中统一以 `••••••` 掩码显示，完整带 token 地址仅用于打开浏览器和「复制面板地址」。
 
 ## 运行
 
@@ -75,7 +72,7 @@ Windows 托盘工具，用右键菜单管理 DeepSeek Harness 的 `dsh web`：�
 }
 ```
 
-自启状态**不在这里**：唯一真源是 `HKCU\...\Run\dsh-helper` 注册表值（数据·单一真源）。`quit_stop_dsh` 是"退出时同时关闭 dsh"勾选项的持久化值（默认不勾）。`language` 取 `auto`（跟随 Windows UI 语言）/ `zh` / `en`，由「语言 / Language」菜单写入。
+自启状态不保存在此处，唯一真源为 `HKCU\...\Run\dsh-helper` 注册表值。`quit_stop_dsh` 是“退出时同时关闭 dsh”勾选项的持久化值（默认不勾）。`language` 取 `auto`（跟随 Windows 界面语言）、`zh` 或 `en`，由「语言 / Language」菜单写入并在保存配置时保持不丢失。
 
 `port` 默认 `3080`（dsh web 官方兜底端口，与 VS Code 扩展默认值一致）。设为具体端口时，启动前会先探测该端口：可用则固定使用；**已被占用时本次自动改用空闲端口**，并在系统通知与日志中说明原因。设为 `0` 表示不使用固定端口，每次都由 dsh/操作系统选择空闲端口。不要选在 Windows 动态端口段（默认 49152–65535）内，否则可能被系统临时端口随机占用。
 
@@ -87,27 +84,21 @@ Windows 托盘工具，用右键菜单管理 DeepSeek Harness 的 `dsh web`：�
 
 ## 打包
 
-使用固定的 Python 解释器和 PyInstaller（由 `build.bat` 顶部的 `PY` 变量指定）：
+`build.bat` 会自动探测 Python（优先 `PYTHON_EXE` 环境变量，其次 `PATH` 中的 `python`，再次 `py -3`），并使用 PyInstaller 打包：
 
 ```text
 build.bat nopause
 ```
 
-`build.bat` 会先跑编译门禁，再把 `onedir/noconsole` 包构建到 `release\dsh-helper-<版本>\`，然后运行 `--smoke` 验证 dsh 命令与端口决策（固定端口可用则用固定端口，否则回退自动端口）。每个版本一个独立目录；目录已存在即拒绝构建，保证每版产物可复现。
+`build.bat` 依次执行语法、双语文案、单元测试与本地更新链验证，生成 `onedir/noconsole` 发布目录 `release\dsh-helper-<版本>\`，随后运行 `--smoke` 验证 `dsh.cmd` 与端口决策。本地构建会检测运行中实例，防止覆盖当前正在运行的目录。
 
-正式发布走 CI：推送 `v<semver>` tag（如 `v1.8.1`），release workflow 会在 GitHub Releases 发布 zip + sha256——与站内更新器消费的布局一致。随包 exe 名为不带版本号的 `dsh-helper.exe`（开机自启注册表存完整路径，版本号由 zip/目录名承担）。
+正式发布由 CI 构建：推送 `v<semver>` 标签（如 `v1.8.15`）后，release workflow 在 GitHub Releases 发布 zip 与 sha256。随包可执行文件固定命名为 `dsh-helper.exe`，版本号写入 PE 文件属性。
 
-## 未启用能力 / 已知缺口
+## 当前边界与说明
 
-按 §落地·交付自查 逐条注明未触发能力及原因：
-
-- **稳定安装位（§稳定安装位自启-1）—— 只做了"优先指向"，机制本身仍未实现**：`paths.INSTALL_DIR`/`INSTALL_EXE`（`%LOCALAPPDATA%\dsh-helper\app\`）已定义、自启也优先指向它，但没有任何流程把版本装进稳定位（更新器仍是原地替换当前包）。在今天这台机器这种"稳定位不存在"的常态下，`get_autostart_cmd()` 会退回**带版本号**的 `release\dsh-helper-<版本>\dsh-helper.exe`——该目录一变/被删，Run 键仍会暂时指向失效路径，直到下次启动自愈。完整 §稳定安装位自启-1（更新器把版本装进稳定位）仍是待办。
-- **i18n 覆盖（§触发式能力·中英双语 i18n）—— 已实现，附具名残留**：模块已采纳，`--lang-audit` 对 `src/main.py` 报 0 条表外中文，本工具全部菜单/通知/弹窗/状态行/校验与错误信息均已翻译。残留：审计只扫 `src/main.py`，其他文件产出的文案（如 `tray_kit` 在未传参时自带的对话框中文、Python/Tk 异常串）不在覆盖内；未走 `i18n.t()` 的一律回落中文——如实登记，不假装全覆盖。
-- **设置窗口（§触发式能力·设置窗口）**：偏好项（自启、启动时启动、刷新间隔、退出清理）只存在于托盘菜单，没有统一设置对话框。
-- **`release.bat`**：不存在。`tests/` 已存在（2026-09-19）——`tests/test_*.py` 覆盖单实例守卫、真实启动路径、语言切换菜单刷新、更新链、UI 封送与退出 fail-open 路径，且 `build.bat` 把**每一个**都当门禁跑，冻结的 `--smoke` 不再是唯一业务检查。
-- **更新 pending 幂等**：`paths.process_pending_update()` 已存在但未接入启动流程，中断的换装不会重试。
-- **`service_link`（§服务唯一性 参考状态机）**：模板已提供 `template/service_link`（NONE → ADOPTED/OWNED → NONE），dsh-helper 仍是内联实现接入与停止。行为通过评审，但未采纳共享状态机。
-- **退出路径 fail-open（§稳定安装位自启-4 / tray_kit）—— 过渡版内联形态，待吸收模板件**：弹窗链路不可用时（`Tk()` 抛 `TclError`，例如 `_internal/` 被掏空），`quit_menu` 记一行日志后按 `quit_stop_dsh=False` 照常退出，不再静默拒绝退出。它**刻意**是 `quit_menu` 内的本地三态裁决；义务是待 `tray_kit` 提供统一形态后改为调用共享件（见 CHANGELOG `## Unreleased`）。
+- **原地更新**：在线更新在当前安装目录内替换文件，尚未自动迁移安装到 `%LOCALAPPDATA%\dsh-helper\app\`。
+- **纯托盘偏好项**：开机自启、启动时拉起服务、刷新间隔、语言与退出清理选项均通过托盘右键菜单管理，无独立设置窗口。
+- **共享模板**：`src/template/` 为指向共享工具模板仓库的 git submodule，全新克隆仓库请使用 `git clone --recurse-submodules`；工具差异参数维护在 `src/app_params.py`。
 
 ## 常见问题
 

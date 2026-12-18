@@ -4,13 +4,21 @@
 对应执行文档【五】回归测试用例 4-9（硬崩溃残留、N=3、年龄上限、并发边界、误删边界、
 update 暂存不被误删）。用例 1-3 由 build.bat 的门禁覆盖（跑测试前后扫新增）。
 """
+import atexit
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _cleanup import rmtree_cleanup  # noqa: E402
+
+_ISOLATED_SCRATCH = None
+if not os.environ.get("DSH_HELPER_SCRATCH_DIR"):
+    _ISOLATED_SCRATCH = tempfile.mkdtemp(prefix="dsh-tempkit-test-")
+    os.environ["DSH_HELPER_SCRATCH_DIR"] = _ISOLATED_SCRATCH
+    atexit.register(lambda p=_ISOLATED_SCRATCH: rmtree_cleanup(p))
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
@@ -89,12 +97,19 @@ check("hard-crash residue swept on next sweep", removed >= 1 and not crashed.exi
 # 口径：新鲜残留不因为「进程被硬杀」就被删；只有超过 keep=3 或超过 24h 才删。
 for p in _dirs():
     rmtree_cleanup(p)
+base_ts = time.time() - 60
 fresh = temp_kit.scratch_dir("gate-fresh")
+os.utime(fresh, (base_ts, base_ts))
 removed = temp_kit.sweep(keep=3, max_age=24 * 60 * 60)
 check("fresh residue within keep=3 is kept", removed == 0 and fresh.exists(),
       (removed, fresh.exists()))
-# 第 4 个新鲜残留进来时，最旧的那个才被删（keep=3）
-more = [temp_kit.scratch_dir("gate-fresh") for _ in range(3)]
+# 第 4 个新鲜残留进来时，最旧的那个才被删（keep=3）；显式递进 mtime 避免 Windows 时钟分辨率并列。
+more = []
+for idx in range(3):
+    entry = temp_kit.scratch_dir("gate-fresh")
+    stamp = base_ts + (idx + 1) * 10
+    os.utime(entry, (stamp, stamp))
+    more.append(entry)
 removed = temp_kit.sweep(keep=3, max_age=24 * 60 * 60)
 check("4th fresh residue evicts the oldest (keep=3)",
       removed == 1 and not fresh.exists() and all(p.exists() for p in more),
@@ -102,8 +117,14 @@ check("4th fresh residue evicts the oldest (keep=3)",
 
 # ---- 崩溃日志：一件一文件 + 保留 10 份 ----
 crash_dir = temp_kit.temp_root() / "crash-test"
-written = [temp_kit.write_crash_log("gate-test", "boom-%d" % i, directory=crash_dir)
-           for i in range(12)]
+crash_base = time.time() - 200
+written = []
+for i in range(12):
+    item = temp_kit.write_crash_log("gate-test", "boom-%d" % i, directory=crash_dir)
+    if item is not None:
+        stamp = crash_base + i * 10
+        os.utime(item, (stamp, stamp))
+    written.append(item)
 check("crash log one-file-per-incident", all(w is not None for w in written), written[:2])
 check("crash log keeps 10", len(list(crash_dir.iterdir())) == 10,
       len(list(crash_dir.iterdir())))
@@ -138,6 +159,8 @@ for p in list(temp_kit.temp_root().iterdir()):
         rmtree_cleanup(p)
 rmtree_cleanup(temp_kit.temp_root())
 check("temp root cleaned up", not temp_kit.temp_root().exists(), str(temp_kit.temp_root()))
+if _ISOLATED_SCRATCH:
+    rmtree_cleanup(_ISOLATED_SCRATCH)
 
 print("TEMP KIT TEST " + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)
 sys.exit(1 if FAILS else 0)

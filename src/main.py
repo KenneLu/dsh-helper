@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import queue
+import tempfile
 import threading
 import time
 import traceback
@@ -209,26 +210,55 @@ CFG = load_config()
 i18n.init(i18n.load_language_from_config(CONFIG_PATH))
 
 
+CONFIG_LOCK = threading.RLock()
+
+
 def save_config():
+    """线程安全、UTF-8 原子落盘配置，保留既有 language 与未知扩展键。"""
     try:
-        CONFIG_PATH.write_text(
-            json.dumps(
+        with CONFIG_LOCK:
+            existing = {}
+            if CONFIG_PATH.exists():
+                try:
+                    parsed = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+                    if isinstance(parsed, dict):
+                        existing = parsed
+                except Exception as exc:
+                    log(f"config read before save failed: {exc}")
+            existing.pop("autostart", None)
+            payload_dict = dict(existing)
+            if "language" not in payload_dict and CFG.get("language"):
+                payload_dict["language"] = CFG["language"]
+            payload_dict.update(
                 {
                     "dsh_cmd": CFG.get("dsh_cmd", ""),
                     "host": CFG.get("host", "127.0.0.1"),
                     "port": CFG.get("port", DEFAULT_PORT),
                     "status_refresh_interval_sec": current_status_refresh_interval(),
                     "start_on_launch": bool(CFG.get("start_on_launch", False)),
-                    # G4.2 条款 5：退出清理勾选必须随 save_config 落盘——
-                    # on_change 即勾即存走的就是这里，漏键 = 持久化静默失效。
                     "quit_stop_dsh": bool(CFG.get("quit_stop_dsh", False)),
-                },
-                ensure_ascii=False,
-                indent=2,
+                }
             )
-            + "\n",
-            encoding="mbcs" if os.name == "nt" else "utf-8",
-        )
+            payload = json.dumps(payload_dict, ensure_ascii=False, indent=2) + "\n"
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{CONFIG_PATH.name}.",
+                suffix=".tmp",
+                dir=str(CONFIG_PATH.parent),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, CONFIG_PATH)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
     except Exception as exc:
         log(f"config save failed: {exc}")
 
@@ -771,9 +801,10 @@ def append_output(line):
     line = line.rstrip()
     if not line:
         return
-    log(f"dsh: {line}")
+    masked = tray_kit.mask_token(line)
+    log(f"dsh: {masked}")
     with STATE_LOCK:
-        STATE["last_output"] = (STATE.get("last_output", []) + [line])[-20:]
+        STATE["last_output"] = (STATE.get("last_output", []) + [masked])[-20:]
         url = normalize_url(line)
         if url:
             STATE["url"] = url
@@ -1117,7 +1148,8 @@ def start_impl():
     refresh_state()
     current = state_copy()
     if current["phase"] in ("starting", "running"):
-        notify(i18n.t("notify_already_running", current.get("url") or i18n.t("notify_starting")))
+        already_url = current.get("url")
+        notify(i18n.t("notify_already_running", display_url(already_url) if already_url else i18n.t("notify_starting")))
         return False
     try:
         command = build_dsh_command()
@@ -1171,7 +1203,7 @@ def start_impl():
         url = current.get("url", "")
         if url and probe_url(url):
             set_state(phase="running", message="", url=url, pid=proc.pid, managed=True)
-            notify(i18n.t("notify_started", url))
+            notify(i18n.t("notify_started", display_url(url)))
             update_menu()
             open_panel(None, None)
             return True
@@ -1449,7 +1481,7 @@ def open_panel(_icon, _item):
     if not url:
         notify(i18n.t("notify_not_running"))
         return
-    log(f"open panel: {url}")
+    log(f"open panel: {display_url(url)}")
     try:
         opened = webbrowser.open(url)
         if not opened:
@@ -1750,7 +1782,10 @@ def toggle_language(_icon, _item):
     """中英切换：改语言 → 持久化 → 显式重建菜单。"""
     new_lang = "en" if i18n.current_lang() == "zh" else "zh"
     i18n.init(new_lang)
-    i18n.save_language_to_config(CONFIG_PATH, new_lang)
+    with CONFIG_LOCK:
+        CFG["language"] = new_lang
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        i18n.save_language_to_config(CONFIG_PATH, new_lang)
     log(f"language switched: {new_lang}")
     notify(i18n.t("notify_lang_switched"))
     # 语言进了签名，update_menu() 就会真的重建；这里再显式补一次，保证「点了立刻变」，
