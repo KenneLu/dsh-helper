@@ -1,4 +1,4 @@
-# dsh-helper v1.8.16
+# dsh-helper v1.8.17
 
 **English** | [简体中文](README.zh-CN.md)
 
