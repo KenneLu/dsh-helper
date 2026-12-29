@@ -3,6 +3,12 @@
 All notable changes to dsh-helper are documented here.
 The tagging convention matches the versions in this file.
 
+## Unreleased
+
+- **公共模板升级至 `diy-tool-kit v1.1.1`（更新防限频抗勿扰 + 单源打包 + 本地真包 OTA 预演与预检）**：
+  - 托盘与启动更新检查透传 `lang` 与 `log`（享受模板 `ETag` 304 免扣配额、限频冷却短路与公开页面兜底）；`check_update_menu` 接入 `update_ui 1.3.0` 单飞防重入与线程安全 `on_dialog` 兜底提示（限频/错误/勿扰下不再静默无反馈）；
+  - 补齐标准 `release.bat` 预检发版脚本；`.github/workflows/release.yml` 切换为模板单源打包 `package_release.py`（`--layout nested`）并纳入第一档本地真包 OTA 预演与 PowerShell 退出码守卫；测试与构建注入 `DIY_TOOL_NO_DIALOG=1` 避免弹窗副作用。
+
 ## 1.8.16
 - **配置保存编码与原子落盘加固**：`save_config()` 改接 `template.config_kit.save_json_config` 实现带锁 UTF-8 原子写（自动创建父目录、同目录临时文件 + `os.replace`），保留磁盘已有的 `language` 及扩展字段，并移除旧版遗留的 `autostart` 键（同时清理出厂 `config.json` 中的 `autostart`）。
 - **Launch Token 全链路脱敏与地址保活**：`append_output()` 日志与 `STATE["last_output"]`、`start_impl()` 通知气泡以及 `open_panel()` 日志统一经过 `tray_kit.mask_token()` 掩码处理，完整带 token 地址仅用于内存、打开浏览器与显式复制；`refresh_state()` 在同端口瞬时探测失败回退发现时保留既有带 token 地址并避让启动过渡态。

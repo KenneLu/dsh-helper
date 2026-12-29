@@ -1369,8 +1369,10 @@ def notify(message):
     if icon is not None:
         try:
             icon.notify(str(message), APP_NAME)
+            return True
         except Exception as exc:
             log(f"notify failed: {exc}")
+    return False
 
 
 # ---- ：签名重画 + 菜单占用探测 -----------------------------------------
@@ -2021,19 +2023,55 @@ LATEST_VERSION = None
 PENDING_UPDATE_CMD = None
 
 
+def _show_update_check_dialog(title, message, kind="info"):
+    """将检查更新的可见提示封送到唯一 Tk UI 线程（供 update_ui 1.3.0 限频/错误/勿扰兜底调用）。"""
+    def _popup():
+        import tkinter as _tk
+        from tkinter import messagebox as _mb
+        _root = _tk.Tk()
+        try:
+            _root.withdraw()
+            try:
+                _root.attributes("-topmost", True)
+            except Exception:
+                pass
+            if kind == "error":
+                _mb.showerror(title, message, parent=_root)
+            elif kind == "warning":
+                _mb.showwarning(title, message, parent=_root)
+            else:
+                _mb.showinfo(title, message, parent=_root)
+        finally:
+            try:
+                _root.destroy()
+            except Exception:
+                pass
+
+    try:
+        ui_post(_popup)
+    except Exception as exc:
+        log(f"update check dialog failed: {exc}")
+
+
 def check_update_menu(_icon=None, _item=None):
-    """统一消息模式（模板 update_ui 1.1.0）：先「正在检查更新…」，1 秒后真查再发结果。"""
+    """统一消息模式（模板 update_ui 1.3.0）：单飞防重入、快速直查、限频/勿扰分级可见兜底。"""
+    lang = i18n.current_lang()
+
     def check():
         global LATEST_VERSION
-        result = update_helper.check_update(VERSION, force=True)
+        result = update_helper.check_update(VERSION, force=True, lang=lang, log=log)
         if result.get("newer"):
             LATEST_VERSION = result["latest"]
         elif not result.get("error"):
             LATEST_VERSION = None
         return result
 
-    update_ui.run_check_flow(check, notify, VERSION, lang=i18n.current_lang(),
-                             on_result=lambda _result: update_menu())
+    update_ui.run_check_flow(
+        check, notify, VERSION, lang=lang,
+        log=log, app_name=APP_NAME,
+        on_result=lambda _result: update_menu(),
+        on_dialog=_show_update_check_dialog,
+    )
 
 _UPDATE_DOWNLOAD_LOCK = threading.Lock()
 
@@ -2907,7 +2945,7 @@ def main() -> int:
     def startup_update_check():
         global LATEST_VERSION
         time.sleep(8)
-        result = update_helper.check_update(VERSION, force=False)
+        result = update_helper.check_update(VERSION, force=False, lang=i18n.current_lang(), log=log)
         if result.get("newer"):
             LATEST_VERSION = result["latest"]
             notify(i18n.t("notify_update_available_menu", result["latest"], VERSION))

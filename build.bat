@@ -168,6 +168,7 @@ rem (temp-leak-regression half retired with conformance_check.py: the submodule
 rem borrow now pins the shared modules, so the copy-drift/leak audit machine is gone.)
 rem ---------------------------------------------------------------------------
 set "DSH_HELPER_DATA_DIR=%CD%\build\test-data"
+set "DIY_TOOL_NO_DIALOG=1"
 echo [TEST] tests suite ...
 rem Run the temp-dir leak check self-verification first (it writes and rolls back its own probe).
 "%PY%" tests\temp_gate_selfcheck.py
@@ -393,6 +394,7 @@ echo [SKIP] frozen smoke skipped (nosmoke): CI runners have no dsh.cmd to valida
 
 echo.
 echo [DONE] release: %FROZEN_EXE%
+set "DIY_TOOL_NO_DIALOG="
 if defined RUN_AFTER start "" "%FROZEN_EXE%"
 if not defined NOPAUSE pause
 exit /b 0
