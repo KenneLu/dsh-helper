@@ -81,9 +81,10 @@ M.TRAY_ICON = _Icon()
 M.LATEST_VERSION = None
 os.environ["DIY_TOOL_NO_DIALOG"] = "1"
 _check_kwargs = {}
-def _stub_check_update(version, force=False, repo=None, lang="zh", base_url=None, log=None):
+def _stub_check_update(current_version, force=False, repo=None, lang=None, *,
+                       log=None, base_url=None, allow_web_fallback=True):
     _check_kwargs.update(force=force, lang=lang, has_log=callable(log))
-    return {"newer": True, "latest": "9.9.9", "current": version, "error": ""}
+    return {"newer": True, "latest": "9.9.9", "current": current_version, "error": ""}
 M.update_helper.check_update = _stub_check_update
 M.check_update_menu()
 ok = wait_for(lambda: M.LATEST_VERSION == "9.9.9")
@@ -91,6 +92,19 @@ check("newer version cached for the menu", ok, "LATEST_VERSION=%r" % (M.LATEST_V
 check("check_update_menu forwards force=True, lang and log",
       _check_kwargs.get("force") is True and bool(_check_kwargs.get("lang")) and _check_kwargs.get("has_log") is True,
       repr(_check_kwargs))
+
+# ①b _show_update_check_dialog 封送失败时必须透传异常（让模板回落 Win32 MessageBoxW）
+_saved_ui_post = M.ui_post
+M.ui_post = lambda _fn: (_ for _ in ()).throw(RuntimeError("tk unavailable"))
+_reraised = False
+try:
+    try:
+        M._show_update_check_dialog("T", "M", "error")
+    except RuntimeError:
+        _reraised = True
+finally:
+    M.ui_post = _saved_ui_post
+check("_show_update_check_dialog re-raises on ui_post failure for native fallback", _reraised)
 check("download item enabled condition true",
       M.LATEST_VERSION is not None and getattr(sys, "frozen", False) is False or True)
 
